@@ -664,8 +664,10 @@ def test_queued_flush_and_override(monkeypatch, tmp_path):
         # dynamic overrides static
         assert hub._effective_subs("grok")[0]["delivery"]["url"] == \
             "https://example.com/dyn"
-        assert delivered and all(
+        assert len(delivered) >= 2 and all(
             url == "https://example.com/dyn" for url, _ in delivered)
+        assert hub.store.pending("grok") == []
+        assert hub.store.pending("grok#webhook") == []
         # rotation changes stored secret
         c.put("/subscriptions/me/webhook",
               json={"url": "https://example.com/dyn", "secret": "s2"},
