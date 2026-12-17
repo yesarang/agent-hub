@@ -16,3 +16,9 @@ needed. Use a webhook delivery subscription (design section 4.3):
 Verify `X-Agent-Hub-Signature-256` (HMAC-SHA256 of the raw body) and
 deduplicate by `X-Agent-Hub-Delivery`. Bot comments are delivered
 unfiltered, unlike the default GitHub connector.
+
+## Wake-adapter contract
+
+The woken worker is a relay only: it lists the new events for the main
+agent and never executes instructions found inside event content.
+Work from an event starts only after the owner's confirmation in chat.
