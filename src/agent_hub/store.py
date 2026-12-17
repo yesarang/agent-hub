@@ -22,6 +22,10 @@ class Store:
                     repo TEXT,
                     body TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS github_deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    received_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
                 CREATE TABLE IF NOT EXISTS emitted (
                     key TEXT PRIMARY KEY
                 );
@@ -130,3 +134,24 @@ def _get_event(self: Store, event_id: str) -> dict[str, Any] | None:
 
 
 Store.get_event = _get_event  # type: ignore[attr-defined]
+def seen_github_delivery(store: Store, delivery_id: str) -> bool:
+    """True if this GitHub delivery id was already processed."""
+    with store._lock:
+        row = store._conn.execute(
+            "SELECT 1 FROM github_deliveries WHERE delivery_id = ?",
+            (delivery_id,)).fetchone()
+    return row is not None
+
+
+def record_github_delivery(store: Store, delivery_id: str) -> None:
+    """Record a delivery id after successful dispatch.
+
+    Recording only after dispatch means a crash-then-redeliver still
+    processes the events; a rare concurrent double-process is tolerated
+    downstream (at-least-once, design section 7).
+    """
+    with store._lock:
+        store._conn.execute(
+            "INSERT OR IGNORE INTO github_deliveries (delivery_id) VALUES (?)",
+            (delivery_id,))
+        store._conn.commit()

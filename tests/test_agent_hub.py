@@ -388,3 +388,12 @@ def test_dispatch_routes_red_to_condition_subs(tmp_path, monkeypatch):
     assert delivered == []  # red closed the gate
     asyncio.run(hub._dispatch(ev("pr.ci_green", "4")))
     assert delivered == ["pr.ci_green"]
+def test_github_delivery_dedup(tmp_path):
+    from agent_hub.store import (Store, record_github_delivery,
+                                 seen_github_delivery)
+
+    store = Store(str(tmp_path / "dedup.db"))
+    assert seen_github_delivery(store, "delivery-1") is False
+    record_github_delivery(store, "delivery-1")
+    assert seen_github_delivery(store, "delivery-1") is True
+    assert seen_github_delivery(store, "delivery-2") is False
