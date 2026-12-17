@@ -513,3 +513,31 @@ def test_validate_target_rejects_private_hosts():
             pass
     validate_target({"url": "https://agent.example.com/hook",
                      "secret": "s"})
+
+
+def test_self_register_webhook_endpoints(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "hub.db"))
+    monkeypatch.setenv("AGENT_HUB_TOKENS", '{"grok": "tok1", "sunny": "tok2"}')
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    from fastapi.testclient import TestClient
+    c = TestClient(hub.app)
+    h = {"Authorization": "Bearer tok1"}
+    r = c.put("/subscriptions/me/webhook",
+              json={"url": "https://example.com/hook", "secret": "s3cr3t"},
+              headers=h)
+    assert r.status_code == 200 and "s3cr3t" not in r.text
+    r = c.get("/subscriptions/me", headers=h)
+    assert r.json()["url"] == "https://example.com/hook"
+    assert "s3cr3t" not in r.text
+    # other agent unaffected
+    r = c.get("/subscriptions/me",
+              headers={"Authorization": "Bearer tok2"})
+    assert r.json()["delivery"] == "immediate"
+    assert c.get("/subscriptions/me").status_code == 401
+    assert c.put("/subscriptions/me/webhook",
+                 json={"url": "https://127.0.0.1/x", "secret": "s"},
+                 headers=h).status_code == 422
+    assert c.delete("/subscriptions/me/webhook",
+                    headers=h).json()["delivery"] == "immediate"
