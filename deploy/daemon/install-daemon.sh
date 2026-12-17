@@ -8,7 +8,7 @@
 # The daemon binary is taken from this repo's .venv if present, else PATH.
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 config="${1:-$HOME/.config/agent-hub/daemon.json}"
 
 if [ ! -f "$config" ]; then
