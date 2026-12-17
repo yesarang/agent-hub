@@ -233,6 +233,31 @@ reliable if both are unambiguous, so they are defined exactly.
 - GitHub does not retry failed webhook deliveries, so the hub must be
   always up (outside any one agent's VM) or reconcile after downtime.
 
+### 7.1 Ordering invariant
+
+Never record completion before the effect completes. An early write is
+allowed only as a recoverable claim, never as a tombstone: a claim that
+a crash leaves behind must be retried or replayed, and manual recovery
+(such as a webhook redelivery) must never be short-circuited by it.
+Writing done-state (emitted, acked, seen, cleared) before the effect it
+describes turns at-least-once delivery into permanent loss when the
+process crashes in between: the record says it happened, so nothing
+retries it.
+
+Review checklist for any state write near an effect:
+
+- Is the state write ordered after the effect? If it is written early,
+  is it only a recoverable claim (retried/replayed after a crash, never
+  blocking manual recovery), with an idempotent effect and a
+  deterministic id?
+- Walk the crash points: if the process dies between each pair of
+  steps, is the event redelivered, or silently dropped?
+- Does dedupe ever discard a redelivery of something not yet processed?
+- Do tests exercise the real dispatch path, not only the pure function?
+- Does gate/condition state react to contradicting events (a later
+  verdict superseding an earlier one, in either direction), or only
+  accumulate?
+
 ## 8. Security
 
 - Webhook signature (HMAC) verification is mandatory.
