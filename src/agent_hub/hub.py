@@ -74,6 +74,39 @@ if _subs_path and os.path.exists(_subs_path):
                 raise ValueError(
                     "condition.all with delivery.batch is not supported")
 
+_dynamic_webhooks: dict[str, dict[str, Any]] = {}
+
+
+def _load_dynamic_webhooks() -> None:
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS dynamic_webhooks "
+            "(agent TEXT PRIMARY KEY, target TEXT)")
+        rows = store._conn.execute(
+            "SELECT agent, target FROM dynamic_webhooks").fetchall()
+    for agent, target in rows:
+        _dynamic_webhooks[agent] = json.loads(target)
+
+
+_load_dynamic_webhooks()
+
+
+def _effective_subs(agent: str) -> list[dict[str, Any]]:
+    subs = SUBSCRIPTIONS.get(agent, [])
+    target = _dynamic_webhooks.get(agent)
+    if not target:
+        return subs
+    if subs:
+        return [{**sub, "delivery": target} for sub in subs]
+    return [{"events": ["pr.opened", "pr.synchronized", "pr.comment",
+                        "pr.review", "pr.review_comment",
+                        "pr.review_requested", "pr.labeled",
+                        "pr.unlabeled", "pr.merged", "pr.closed",
+                        "pr.ci_green", "pr.ci_red", "ci.completed",
+                        "issue.opened", "issue.comment", "issue.closed"],
+             "delivery": target}]
+
+
 _connections: dict[str, WebSocket] = {}
 _connection_tokens: dict[str, str] = {}
 
@@ -105,11 +138,15 @@ async def _webhook_retry_worker() -> None:
         for key, event in pending_for_suffix(store, "#webhook"):
             agent = key[: -len("#webhook")]
             targets = [
-                sub["delivery"] for sub in SUBSCRIPTIONS.get(agent, [])
+                sub["delivery"] for sub in _effective_subs(agent)
                 if _is_webhook(sub) and matches(sub, event)
             ]
             if targets:
                 await _deliver_webhooks(agent, targets, event)
+        for agent, target in list(_dynamic_webhooks.items()):
+            for event in store.pending(agent):
+                if await deliver_webhook(target, event):
+                    store.ack(agent, event["id"])
 
 
 @app.on_event("startup")
@@ -152,7 +189,8 @@ def _batch_policy(sub: dict[str, Any]) -> dict[str, Any] | None:
 async def _dispatch(event: dict[str, Any]) -> None:
     """Store one event and deliver it to matching subscriptions."""
     store.append(event)
-    for agent, subs in SUBSCRIPTIONS.items():
+    for agent in set(SUBSCRIPTIONS) | set(_dynamic_webhooks):
+        subs = _effective_subs(agent)
         immediate: list[dict[str, Any]] = []
         for sub in subs:
             if sub.get("condition", {}).get("all"):
@@ -189,7 +227,7 @@ async def _batch_worker() -> None:
 
 async def _flush_batches(now: float) -> None:
     for group in batch_due(store):
-        subs = [s for s in SUBSCRIPTIONS.get(group["agent"], [])
+        subs = [s for s in _effective_subs(group["agent"])
                 if s.get("name", "") == group["subscription"]]
         if not subs:
             batch_clear(store, group["agent"], group["subscription"],
@@ -370,6 +408,84 @@ async def _token_recheck_worker() -> None:
                         await ws.close(code=4401)
                     except Exception:
                         pass
+
+
+def _auth_agent(authorization: str | None) -> str:
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    agent = _agent_for_token(token)
+    if not agent:
+        raise HTTPException(401, "invalid token")
+    return agent
+
+
+@app.put("/subscriptions/me/webhook")
+async def put_my_webhook(request: Request,
+                         authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(422, "invalid JSON body")
+    if not isinstance(body, dict) or not isinstance(
+            body.get("secret", ""), str):
+        raise HTTPException(422, "url and secret must be strings")
+    target = {"kind": "webhook", "url": body.get("url", ""),
+              "secret": body.get("secret", "")}
+    if body.get("auth"):
+        target["auth"] = body["auth"]
+    try:
+        validate_target(target)
+        import ipaddress as _ip
+        import socket as _socket
+        from urllib.parse import urlsplit as _split
+        host = _split(target["url"]).hostname or ""
+        for info in _socket.getaddrinfo(host, 443, proto=_socket.IPPROTO_TCP):
+            if not _ip.ip_address(info[4][0]).is_global:
+                raise ValueError("webhook host resolves to non-public address")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    except OSError:
+        raise HTTPException(422, "webhook host does not resolve")
+    _dynamic_webhooks[agent] = target
+    with store._lock:
+        store._conn.execute(
+            "INSERT OR REPLACE INTO dynamic_webhooks VALUES (?, ?)",
+            (agent, json.dumps(target)))
+        store._conn.commit()
+    for key, event in pending_for_suffix(store, "#webhook"):
+        if key == f"{agent}#webhook":
+            _spawn(_deliver_webhooks(agent, [target], event))
+    for event in store.pending(agent):
+        async def _flush(ev=event):
+            if await deliver_webhook(target, ev):
+                store.ack(agent, ev["id"])
+        _spawn(_flush())
+    return {"agent": agent, "delivery": "webhook", "url": target["url"]}
+
+
+@app.delete("/subscriptions/me/webhook")
+async def delete_my_webhook(authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    _dynamic_webhooks.pop(agent, None)
+    with store._lock:
+        store._conn.execute(
+            "DELETE FROM dynamic_webhooks WHERE agent = ?", (agent,))
+        store._conn.commit()
+    return {"agent": agent, "delivery": "immediate"}
+
+
+@app.get("/subscriptions/me")
+async def get_my_subscription(authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    target = _dynamic_webhooks.get(agent)
+    if target:
+        return {"agent": agent, "delivery": "webhook",
+                "url": target["url"], "source": "dynamic"}
+    for sub in SUBSCRIPTIONS.get(agent, []):
+        if _is_webhook(sub):
+            return {"agent": agent, "delivery": "webhook",
+                    "url": sub["delivery"]["url"], "source": "static"}
+    return {"agent": agent, "delivery": "immediate"}
 
 
 @app.get("/healthz")
