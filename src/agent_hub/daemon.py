@@ -44,7 +44,7 @@ def deliver(adapter: dict[str, Any], event: dict[str, Any]) -> None:
 
 async def run(config: dict[str, Any]) -> None:
     seen: set[str] = set()
-    url = f"{config['hub_url']}?token={config['token']}"
+    url = config['hub_url']
     backoff = 5
     while True:
         try:
@@ -53,7 +53,9 @@ async def run(config: dict[str, Any]) -> None:
             # ping_timeout makes a silently dead connection fail fast so the
             # reconnect (and the hub's backlog replay) kicks in.
             async with websockets.connect(
-                url, open_timeout=30, ping_interval=20, ping_timeout=20
+                url, open_timeout=30, ping_interval=20, ping_timeout=20,
+                additional_headers={
+                    "Authorization": f"Bearer {config['token']}"},
             ) as ws:
                 print("agent-hub daemon: connected", file=sys.stderr)
                 backoff = 5

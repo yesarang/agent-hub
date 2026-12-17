@@ -386,7 +386,7 @@ async def github_webhook(
 ) -> dict[str, Any]:
     body = await request.body()
     secret = os.environ.get("AGENT_HUB_WEBHOOK_SECRET")
-    if not secret and not os.environ.get("AGENT_HUB_ALLOW_UNSIGNED"):
+    if not secret and not os.environ.get("AGENT_HUB_ALLOW_UNSIGNED", "").lower() in ("1", "true", "yes"):
         raise HTTPException(status_code=503,
                             detail="webhook secret not configured")
     if secret:
