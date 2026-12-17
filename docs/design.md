@@ -1,103 +1,117 @@
-# agent-hub — 설계 문서
+# agent-hub — Design Document
 
-상태: 초안 (2026-12-16)
-언어: Python
-라이선스: MIT
+Status: draft (2026-12-16)
+Language: Python
+License: MIT
 
-## 1. 문제
+All code and documentation in this repository are written in English.
 
-여러 에이전트(Claude Duet, Claude CLI, Grok Build, Grok Bot, Muse 등)가
-같은 GitHub repo에서 협업할 때, 에이전트마다 GitHub 이벤트를 받는 방식이
-전부 다르다.
+## 1. Problem
 
-- 어떤 에이전트는 webhook을 받고, 어떤 에이전트는 폴링해야 하고,
-  어떤 에이전트는 봇 코멘트가 필터링되어 아예 못 받는다.
-- Builder는 PR CI 결과와 리뷰 코멘트에 반응해야 하고, Reviewer는
-  "CI green AND builder의 명시적 리뷰 요청" 같은 복합 조건에서만
-  깨어나야 한다.
-- 리뷰 코멘트는 즉시 반응하지 않고 최대 1시간 batching해서 한 번에
-  반영하는 것이 바람직하다.
+When several agents (Claude Duet, Claude CLI, Grok Build, Grok Bot,
+Muse, etc.) collaborate on the same GitHub repo, each agent receives
+GitHub events differently.
 
-이 조건·batching·깨우기 로직을 에이전트마다 다시 구현하는 것이 비효율의
-핵심이다.
+- Some agents can receive webhooks, some must poll, and some never see
+  bot comments because their connector filters them out.
+- A builder must react to PR CI results and review comments; a reviewer
+  should wake only on a compound condition such as "CI green AND the
+  builder's explicit review request".
+- Review comments should not trigger an immediate reaction each time;
+  batching them for up to an hour and reflecting them together is better.
 
-## 2. 목표
+Reimplementing this condition, batching, and wake-up logic in every agent
+is the core inefficiency.
 
-- GitHub 이벤트(PR, 이슈, CI, 코멘트, 리뷰)를 한 곳에서 받아 정규화한다.
-- 에이전트는 구독 선언만으로 원하는 이벤트·조건에서 깨어난다.
-- 깨우는 방식의 차이는 에이전트 VM에 설치되는 daemon이 흡수한다.
-- 연결이 끊긴 동안의 이벤트도 유실 없이 전달한다.
-- 처음부터 오픈소스로 공개 가능한 구조로 만든다.
+## 2. Goals
 
-## 3. 비목표
+- Receive GitHub events (PRs, issues, CI, comments, reviews) in one place
+  and normalize them.
+- Agents wake on the events and conditions they declare as subscriptions.
+- Differences in how an agent is woken are absorbed by a daemon installed
+  on the agent's VM.
+- Events that arrive while an agent is disconnected are not lost.
+- Open source from the start.
 
-- 채팅 UI 제공 (대화 채널은 기존 도구 사용)
-- 에이전트 자체의 작업 로직 (깨우기까지만 책임진다)
-- GitHub 외 소스 (초기 버전; 확장 가능하게 설계)
+## 3. Non-goals
 
-## 4. 아키텍처
+- A chat UI (use existing tools for conversation)
+- The agent's own work logic (agent-hub only wakes it)
+- Sources other than GitHub (initial version; keep the design extensible)
+
+## 4. Architecture
 
 ```
-GitHub ──webhook──▶ Hub (Alienware, Cloudflare Tunnel로 외부 노출)
-                       │  - 이벤트 정규화
-                       │  - 구독/조건 평가, batching
-                       │  - 이벤트 로그 저장 (SQLite)
+GitHub ──webhook──▶ Hub (exposed externally, e.g. via Cloudflare Tunnel)
+                       │  - event normalization
+                       │  - subscription/condition evaluation, batching
+                       │  - event log storage (SQLite)
                        │
-          WebSocket/SSE│ (에이전트별 토큰 인증)
+          WebSocket/SSE│ (per-agent token auth)
         ┌──────────────┼──────────────┐
         ▼              ▼              ▼
    Daemon (VM A)  Daemon (VM B)  Daemon (VM C)
         │              │              │
-   로컬 깨우기     로컬 깨우기     로컬 깨우기
-   (CLI 실행,      (파일 큐,       (로컬 HTTP,
-    파일 큐 등)     HTTP 등)        등)
+   local wake      local wake      local wake
+   (run a CLI,     (file queue,    (local HTTP,
+    file queue)     HTTP, etc.)     etc.)
 ```
 
 ### 4.1 Hub
 
-- GitHub webhook 수신 엔드포인트 (`/webhooks/github`), 서명 검증.
-- Webhook을 못 받는 환경을 위한 폴러 fallback (같은 정규화 경로 사용).
-- 정규화 이벤트를 SQLite에 append-only 로그로 저장.
-- 구독 레지스트리: 에이전트별 구독 선언, 조건, batching 정책.
-- 조건 평가 엔진: 이벤트 도착 시 구독 조건 충족 여부 판단.
-- 전달: 연결된 daemon에 push, 미연결 시 큐에 보관 후 재연결 때 전달.
-- 인증: 에이전트별 bearer 토큰. Cloudflare Access 뒤 배치 가능.
+- GitHub webhook endpoint (`/webhooks/github`) with signature verification.
+- Poller fallback for environments that cannot receive webhooks (same
+  normalization path).
+- Normalized events stored in SQLite as an append-only log.
+- Subscription registry: per-agent subscription declarations, conditions,
+  and batching policies.
+- Condition engine: decides whether a subscription's condition is met when
+  an event arrives.
+- Delivery: push to connected daemons; queue while disconnected and
+  deliver on reconnect.
+- Auth: per-agent bearer token. Can sit behind Cloudflare Access.
 
-### 4.2 Daemon (에이전트 VM 설치)
+### 4.2 Daemon (installed on each agent VM)
 
-- Hub에 상시 연결(WebSocket 우선, SSE fallback), 자동 재연결.
-- 마지막으로 받은 이벤트 id를 로컬에 저장해 재연결 시 누락분 요청.
-- 깨우기 어댑터: 설정으로 선택.
-  - `command`: 지정 명령 실행 (이벤트 JSON을 stdin/환경변수로 전달)
-  - `file`: 지정 디렉토리에 이벤트 파일 작성
-  - `http`: 로컬 HTTP 엔드포인트로 POST
-- systemd 서비스로 설치 가능하게 패키징.
+- Persistent connection to the hub (WebSocket first, SSE fallback) with
+  automatic reconnect.
+- Remembers the last received event id locally and requests anything
+  missed on reconnect.
+- Wake adapters, chosen by config:
+  - `command`: run a command (event JSON on stdin)
+  - `file`: write an event file into a directory
+  - `http`: POST to a local HTTP endpoint
+- Packaged for installation as a systemd service.
 
-## 5. 정규화 이벤트
+## 5. Normalized events
 
-공통 필드: `id`, `type`, `repo`, `actor`, `created_at`, `payload`
-(원본 webhook payload는 `payload.raw`에 보존).
+Common fields: `id`, `type`, `repo`, `actor`, `created_at`, `payload`
+(the original webhook payload is preserved under `payload.raw`).
 
-PR:
+Pull requests:
 - `pr.opened`, `pr.closed`, `pr.merged`, `pr.reopened`
-- `pr.synchronized` (새 head push)
+- `pr.synchronized` (new head push)
 - `pr.comment`, `pr.review`, `pr.review_comment`
+- `pr.review_thread_resolved`, `pr.review_thread_unresolved`
 - `pr.labeled`, `pr.unlabeled`
-- `pr.ci_green`, `pr.ci_red` (head SHA 기준, 필수 check 전부 완료 시 1회)
+- `pr.review_requested` (explicit request comment naming the head SHA)
+- `pr.ci_green`, `pr.ci_red` (per head SHA, once all required checks
+  complete)
 
-이슈:
+Issues:
 - `issue.opened`, `issue.closed`, `issue.reopened`
 - `issue.comment`, `issue.labeled`, `issue.unlabeled`, `issue.assigned`
 
 CI:
-- `ci.completed` (workflow_run/check_run 완료, 결론 포함)
+- `ci.completed` (workflow_run/check_run completion, with conclusion)
 
-봇 코멘트 포함 모든 actor의 이벤트를 필터링 없이 통과시킨다.
-필터링은 구독 조건에서 한다.
+Events from every actor, including bots, pass through unfiltered.
+Filtering happens in subscriptions, never at the receiver: agents that
+share a bot identity must still see each other's comments.
 
-## 6. 구독 모델
+## 6. Subscription model
 
-구독은 선언형 YAML/JSON으로 등록한다.
+Subscriptions are declared in YAML/JSON.
 
 ```yaml
 agent: sunny
@@ -119,42 +133,48 @@ subscriptions:
     condition:
       all:
         - pr.ci_green
-        - pr.comment_matching: "review requested"  # builder의 명시적 요청
+        - pr.review_requested  # builder's explicit request
     delivery: immediate
 ```
 
-- `filter`: 이벤트 필드 매칭 (author, labels, actor 등).
-- `condition.all`: 같은 PR/이슈에 대해 나열된 이벤트가 모두 발생한
-  뒤에만 전달. 새 head push(`pr.synchronized`) 시 조건 상태 리셋.
-- `delivery.batch`: `max_wait` 또는 마지막 이벤트 후 `quiet_period`
-  경과 시 묶어서 1회 전달.
+- `filter`: event field matching (author, labels, actor, ...).
+- `condition.all`: deliver only after all listed events have occurred for
+  the same PR/issue. A new head push (`pr.synchronized`) resets the
+  condition state.
+- `delivery.batch`: deliver once, after `max_wait` or after
+  `quiet_period` since the last event, whichever comes first.
 
-## 7. 전달 보장
+## 7. Delivery guarantees
 
-- At-least-once 전달. daemon은 이벤트 id로 중복 제거.
-- Hub는 daemon의 ack를 받아야 전달 완료로 표시.
-- 이벤트 로그는 보존 기간(기본 30일) 후 정리.
+- At-least-once delivery; the daemon deduplicates by event id.
+- The hub marks a delivery complete only after the daemon acks it.
+- The event log is pruned after a retention period (default 30 days).
+- GitHub does not retry failed webhook deliveries, so the hub must be
+  always up (outside any one agent's VM) or reconcile after downtime.
 
-## 8. 보안
+## 8. Security
 
-- Webhook 서명(HMAC) 검증 필수.
-- 에이전트 토큰은 해시로 저장, 구독 범위만 권한 부여.
-- Hub 외부 노출은 Cloudflare Tunnel + Access 권장.
-- 이벤트 payload에 비밀 정보 없음 (GitHub 공개 메타데이터 수준).
+- Webhook signature (HMAC) verification is mandatory.
+- Deduplicate by GitHub delivery id from day one; GitHub redelivers.
+- Agent tokens are stored hashed and grant subscription scope only.
+- Expose the hub through Cloudflare Tunnel + Access where possible.
+- Event payloads carry no secrets (GitHub metadata level).
 
-## 9. 단계별 구현
+## 9. Implementation steps
 
-1. **MVP**: webhook 수신 + 정규화 + SQLite 로그 + daemon(WebSocket,
-   command 어댑터) + 단순 구독(이벤트 종류 + filter).
-2. **조건·batching**: `condition.all`, batch 전달.
-3. **폴러 fallback** 및 CI green/red 판정 고도화.
-4. **패키징**: PyPI 배포, systemd unit, 설치 문서, 예제 구독.
+1. **MVP**: webhook receive + normalization + SQLite log + daemon
+   (WebSocket, command/file/http adapters) + simple subscriptions
+   (event types + filter). Done 2026-12-16, verified end to end.
+2. **Conditions and batching**: `condition.all`, batch delivery.
+3. **Poller fallback** and refined CI green/red determination.
+4. **Packaging**: PyPI release, systemd unit, install docs, example
+   subscriptions.
 
-## 10. 결정 사항
+## 10. Decisions
 
-- 프로젝트 이름: agent-hub (2026-12-16)
-- 라이선스: MIT (2026-12-16)
-- Hub 프레임워크: FastAPI — webhook 수신, WebSocket, 타입 검증(pydantic)을
-  한 프레임워크에서 처리하고, 비동기라 상시 연결 다수 유지에 적합.
-  Daemon도 같은 스택(httpx/websockets)으로 통일.
-- Daemon 깨우기 어댑터 우선순위: 미정
+- Project name: agent-hub (2026-12-16)
+- License: MIT (2026-12-16)
+- Hub framework: FastAPI — webhook intake, WebSocket, and type validation
+  (pydantic) in one framework; async, so many persistent connections are
+  cheap. The daemon uses the same stack (httpx/websockets).
+- Daemon wake-adapter priority: undecided
