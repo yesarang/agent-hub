@@ -196,3 +196,25 @@ def test_hub_imports_with_subscriptions_file(tmp_path):
         capture_output=True, text=True, env=env)
     assert result.returncode == 0, result.stderr
     assert "ok" in result.stdout
+
+
+def test_evaluate_ci_rules():
+    from agent_hub.ci import evaluate_ci
+
+    def run(name, status="completed", conclusion="success", rid=1):
+        return {"name": name, "status": status, "conclusion": conclusion, "id": rid}
+
+    assert evaluate_ci([]) == "green"
+    assert evaluate_ci([run("a"), run("b", conclusion="skipped")]) == "green"
+    assert evaluate_ci([run("a"), run("b", status="in_progress",
+                                     conclusion=None)]) is None
+    assert evaluate_ci([run("a", conclusion="failure")]) == "red"
+    assert evaluate_ci([run("a", conclusion="cancelled")]) == "red"
+    # Superseded cancelled run ignored when a newer run succeeds.
+    assert evaluate_ci([run("a", conclusion="cancelled", rid=1),
+                        run("a", rid=2)]) == "green"
+    # Required check that never reports keeps pending.
+    assert evaluate_ci([run("a")], required={"a", "b"}) is None
+    # Optional failure does not block when required set is named.
+    assert evaluate_ci([run("a"), run("opt", conclusion="failure")],
+                       required={"a"}) == "green"

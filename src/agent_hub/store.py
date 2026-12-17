@@ -22,6 +22,9 @@ class Store:
                     repo TEXT,
                     body TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS emitted (
+                    key TEXT PRIMARY KEY
+                );
                 CREATE TABLE IF NOT EXISTS deliveries (
                     agent TEXT NOT NULL,
                     event_id TEXT NOT NULL,
@@ -95,3 +98,12 @@ def pending_for_suffix(store: Store, suffix: str) -> list[tuple[str, dict[str, A
             (f"%{suffix}",),
         ).fetchall()
     return [(agent, json.loads(body)) for agent, body in rows]
+
+
+def mark_emitted(store: Store, key: str) -> bool:
+    """True the first time a synthetic-event key is marked, else False."""
+    with store._lock:
+        cur = store._conn.execute(
+            "INSERT OR IGNORE INTO emitted (key) VALUES (?)", (key,))
+        store._conn.commit()
+        return cur.rowcount == 1
