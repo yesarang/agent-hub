@@ -233,6 +233,25 @@ reliable if both are unambiguous, so they are defined exactly.
 - GitHub does not retry failed webhook deliveries, so the hub must be
   always up (outside any one agent's VM) or reconcile after downtime.
 
+### 7.1 Ordering invariant
+
+Never record completion before the effect completes, unless the effect
+is idempotent and will be replayed. Writing done-state (emitted,
+acked, seen, cleared) before the effect it describes turns at-least-once
+delivery into permanent loss when the process crashes in between: the
+record says it happened, so nothing retries it.
+
+Review checklist for any state write near an effect:
+
+- Is the state write ordered after the effect, or is the effect
+  idempotent with a deterministic id and a replay path?
+- Walk the crash points: if the process dies between each pair of
+  steps, is the event redelivered, or silently dropped?
+- Does dedupe ever discard a redelivery of something not yet processed?
+- Do tests exercise the real dispatch path, not only the pure function?
+- Does gate/condition state react to contradicting events (for example
+  red after green), or only accumulate?
+
 ## 8. Security
 
 - Webhook signature (HMAC) verification is mandatory.
