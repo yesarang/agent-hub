@@ -315,3 +315,23 @@ def test_github_delivery_dedup(tmp_path):
     record_github_delivery(store, "delivery-1")
     assert seen_github_delivery(store, "delivery-1") is True
     assert seen_github_delivery(store, "delivery-2") is False
+
+
+def test_pr_comment_carries_pr_fields():
+    from agent_hub.normalize import normalize
+
+    payload = {
+        "action": "created",
+        "repository": {"full_name": "o/r"},
+        "sender": {"login": "reviewer"},
+        "issue": {"number": 7, "title": "T", "html_url": "https://x/7",
+                  "user": {"login": "builder"},
+                  "labels": [{"name": "review:sunny"}],
+                  "pull_request": {"url": "x"}},
+        "comment": {"body": "hi", "user": {"login": "reviewer"},
+                    "html_url": "x"},
+    }
+    event = normalize("issue_comment", payload)[0]
+    assert event["type"] == "pr.comment"
+    assert event["pr"]["author"] == "builder"
+    assert event["pr"]["labels"] == ["review:sunny"]
