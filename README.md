@@ -1,6 +1,6 @@
 # agent-hub
 
-GitHub event pub/sub that wakes coding agents. See DESIGN.md.
+GitHub event pub/sub that wakes coding agents. See docs/design.md.
 
 ## Quick start
 
@@ -12,3 +12,10 @@ Hub:
 Daemon (on each agent VM): see src/agent_hub/daemon.py for config format.
 
     agent-hub-daemon
+
+Run it as a systemd user service so it restarts after crashes and machine
+replacement (re-run the installer once on a new machine; it is idempotent).
+The hub keeps unacked events, so anything that arrives while the daemon is
+down is replayed on reconnect.
+
+    deploy/install-daemon.sh ~/.config/agent-hub/daemon.json

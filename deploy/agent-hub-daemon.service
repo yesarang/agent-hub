@@ -1,0 +1,15 @@
+[Unit]
+Description=agent-hub daemon (wakes this agent on GitHub events)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# install-daemon.sh rewrites these two lines for the local checkout/config.
+ExecStart=/usr/bin/env agent-hub-daemon
+Environment=AGENT_HUB_DAEMON_CONFIG=%h/.config/agent-hub/daemon.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -45,9 +45,18 @@ def deliver(adapter: dict[str, Any], event: dict[str, Any]) -> None:
 async def run(config: dict[str, Any]) -> None:
     seen: set[str] = set()
     url = f"{config['hub_url']}?token={config['token']}"
+    backoff = 5
     while True:
         try:
-            async with websockets.connect(url) as ws:
+            # open_timeout: the hub behind a tunnel can take a while to
+            # complete the handshake; the 10s default timed out in practice.
+            # ping_timeout makes a silently dead connection fail fast so the
+            # reconnect (and the hub's backlog replay) kicks in.
+            async with websockets.connect(
+                url, open_timeout=30, ping_interval=20, ping_timeout=20
+            ) as ws:
+                print("agent-hub daemon: connected", file=sys.stderr)
+                backoff = 5
                 async for raw in ws:
                     event = json.loads(raw)
                     if event["id"] not in seen:
@@ -55,9 +64,11 @@ async def run(config: dict[str, Any]) -> None:
                         deliver(config["adapter"], event)
                     await ws.send(json.dumps(
                         {"type": "ack", "event_id": event["id"]}))
-        except Exception as exc:  # reconnect with backoff
-            print(f"agent-hub daemon: {exc}; retrying in 5s", file=sys.stderr)
-            await asyncio.sleep(5)
+        except Exception as exc:  # reconnect with backoff; hub replays backlog
+            print(f"agent-hub daemon: {exc}; retrying in {backoff}s",
+                  file=sys.stderr)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
 
 
 def main() -> None:

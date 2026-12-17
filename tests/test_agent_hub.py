@@ -46,6 +46,24 @@ def test_review_requested_comment():
     assert types == ["pr.comment", "pr.review_requested"]
 
 
+def test_review_thread_resolved_and_unresolved():
+    payload = pr_payload()
+    payload["thread"] = {
+        "node_id": "PRRT_1",
+        "comments": [{"html_url": "https://example.com/c9"}],
+    }
+    payload["action"] = "resolved"
+    event = normalize("pull_request_review_thread", payload)[0]
+    assert event["type"] == "pr.review_thread_resolved"
+    assert event["pr"]["number"] == 42
+    assert event["thread"]["node_id"] == "PRRT_1"
+    assert event["thread"]["first_comment_url"] == "https://example.com/c9"
+
+    payload["action"] = "unresolved"
+    event = normalize("pull_request_review_thread", payload)[0]
+    assert event["type"] == "pr.review_thread_unresolved"
+
+
 def test_issue_labeled():
     payload = {
         "action": "labeled",

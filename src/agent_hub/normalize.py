@@ -113,6 +113,24 @@ def normalize(github_event: str, payload: dict[str, Any]) -> list[dict[str, Any]
         }
         events.append(event)
 
+    elif github_event == "pull_request_review_thread":
+        mapping = {
+            "resolved": "pr.review_thread_resolved",
+            "unresolved": "pr.review_thread_unresolved",
+        }
+        if action not in mapping:
+            return []
+        event = _base(mapping[action], payload)
+        _pr_fields(event, payload["pull_request"])
+        thread = payload.get("thread", {})
+        comments = thread.get("comments") or []
+        event["thread"] = {
+            "node_id": thread.get("node_id"),
+            "comment_count": len(comments),
+            "first_comment_url": comments[0].get("html_url") if comments else None,
+        }
+        events.append(event)
+
     elif github_event == "issues":
         issue = payload["issue"]
         mapping = {
