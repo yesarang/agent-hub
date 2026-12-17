@@ -27,7 +27,7 @@ import httpx
 
 from .ci import evaluate_ci
 from .normalize import normalize
-from .token_cli import agent_for_token as _db_agent_for_token
+from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
 from .webhook_delivery import deliver_webhook, validate_target
 from .store import Store, mark_emitted, matches, pending_for_suffix
 
@@ -57,6 +57,7 @@ if _subs_path and os.path.exists(_subs_path):
                 validate_target(_sub["delivery"])  # https + secret required
 
 _connections: dict[str, WebSocket] = {}
+_connection_tokens: dict[str, str] = {}
 
 
 def _agent_for_token(token: str | None) -> str | None:
@@ -66,7 +67,7 @@ def _agent_for_token(token: str | None) -> str | None:
     if agent:
         return agent
     for agent, expected in TOKENS.items():
-        if hmac.compare_digest(token, expected):
+        if hmac.compare_digest(token, expected) and not is_revoked(store, agent):
             return agent
     return None
 
@@ -96,6 +97,7 @@ async def _webhook_retry_worker() -> None:
 @app.on_event("startup")
 async def _start_retry_worker() -> None:
     _spawn(_webhook_retry_worker())
+    _spawn(_token_recheck_worker())
 
 
 
@@ -256,6 +258,22 @@ async def _verify_review_request(event: dict[str, Any]) -> None:
         mark_emitted(store, f"review-requested:{repo}:{number}:{head}")
 
 
+
+async def _token_recheck_worker() -> None:
+    """Drop live connections whose token was revoked/rotated."""
+    while True:
+        await asyncio.sleep(30)
+        for agent, token in list(_connection_tokens.items()):
+            if _agent_for_token(token) != agent:
+                ws = _connections.pop(agent, None)
+                _connection_tokens.pop(agent, None)
+                if ws is not None:
+                    try:
+                        await ws.close(code=4401)
+                    except Exception:
+                        pass
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
@@ -296,6 +314,7 @@ async def subscribe(ws: WebSocket) -> None:
         return
     await ws.accept()
     _connections[agent] = ws
+    _connection_tokens[agent] = token
     try:
         for event in store.pending(agent):
             await ws.send_json(event)
@@ -308,3 +327,4 @@ async def subscribe(ws: WebSocket) -> None:
     finally:
         if _connections.get(agent) is ws:
             _connections.pop(agent, None)
+            _connection_tokens.pop(agent, None)

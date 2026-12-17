@@ -320,3 +320,13 @@ def test_token_issue_revoke(tmp_path):
     assert agent_for_token(store, token2) == "sunny"
     assert revoke(store, "sunny") is True
     assert agent_for_token(store, token2) is None
+
+
+def test_revoke_tombstone_blocks_env_fallback(tmp_path):
+    from agent_hub.store import Store
+    from agent_hub.token_cli import is_revoked, revoke
+
+    store = Store(str(tmp_path / "tomb.db"))
+    assert is_revoked(store, "sunny") is False
+    revoke(store, "sunny")
+    assert is_revoked(store, "sunny") is True

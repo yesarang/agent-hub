@@ -46,12 +46,25 @@ def issue(store: Store, agent: str) -> str:
 
 
 def revoke(store: Store, agent: str) -> bool:
+    """Revoke by tombstone: DB state is authoritative over env tokens,
+    so a revoked agent cannot fall back to AGENT_HUB_TOKENS."""
     _ensure_table(store)
     with store._lock:
-        cur = store._conn.execute(
-            "DELETE FROM agent_tokens WHERE agent = ?", (agent,))
+        store._conn.execute(
+            "INSERT INTO agent_tokens (agent, token_hash) VALUES (?, '')"
+            " ON CONFLICT(agent) DO UPDATE SET token_hash = ''",
+            (agent,))
         store._conn.commit()
-        return cur.rowcount == 1
+    return True
+
+
+def is_revoked(store: Store, agent: str) -> bool:
+    _ensure_table(store)
+    with store._lock:
+        row = store._conn.execute(
+            "SELECT token_hash FROM agent_tokens WHERE agent = ?",
+            (agent,)).fetchone()
+    return row is not None and row[0] == ""
 
 
 def agent_for_token(store: Store, token: str) -> str | None:
