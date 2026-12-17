@@ -15,7 +15,9 @@ GitHub Settings -> Developer settings -> GitHub Apps -> New GitHub App:
   - Checks: Read-only
   - Pull requests: Read-only
   - Issues: Read-only
-  - Contents: Read-only (branch protection reads)
+  - Actions: Read-only (workflow run events)
+  - Administration: Read-only (branch protection required-check reads;
+    without it that lookup returns 403 and pr.ci_green/red never fire)
   - Metadata: Read-only (mandatory)
 - Subscribe to events: Pull request, Pull request review,
   Pull request review comment, Pull request review thread,
