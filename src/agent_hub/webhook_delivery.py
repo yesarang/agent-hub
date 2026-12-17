@@ -23,6 +23,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import sys
 from typing import Any
 
 import httpx
@@ -71,8 +72,12 @@ async def deliver_webhook(
                                              headers=headers)
                 if 200 <= response.status_code < 300:
                     return True
-            except httpx.HTTPError:
-                pass
+                print(f"webhook delivery to {target['url'].split('/')[2]} "
+                      f"failed: HTTP {response.status_code}",
+                      file=sys.stderr)
+            except httpx.HTTPError as exc:
+                print(f"webhook delivery error: {type(exc).__name__}",
+                      file=sys.stderr)
             if attempt + 1 < MAX_ATTEMPTS:
                 await sleep(BASE_DELAY_SECS * (2 ** attempt))
         return False
