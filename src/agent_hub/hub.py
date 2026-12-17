@@ -26,7 +26,10 @@ from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocke
 import httpx
 
 from .ci import evaluate_ci
+from .conditions import (batch_add, batch_clear, batch_due, condition_record,
+                         parse_duration)
 from .normalize import normalize
+from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
 from .webhook_delivery import deliver_webhook, validate_target
 from .store import (Store, mark_emitted, matches, pending_for_suffix,
                     record_github_delivery, seen_github_delivery)
@@ -55,15 +58,30 @@ if _subs_path and os.path.exists(_subs_path):
         for _sub in _subs:
             if _is_webhook(_sub):
                 validate_target(_sub["delivery"])  # https + secret required
+            if (_sub.get("condition", {}).get("all")
+                    or isinstance(_sub.get("delivery"), dict)
+                    and isinstance(_sub["delivery"].get("batch"), dict)):
+                if not _sub.get("name"):
+                    raise ValueError(
+                        "condition/batch subscriptions require a name")
+            if _sub.get("condition", {}).get("all") and \
+                    isinstance(_sub.get("delivery"), dict) and \
+                    isinstance(_sub["delivery"].get("batch"), dict):
+                raise ValueError(
+                    "condition.all with delivery.batch is not supported")
 
 _connections: dict[str, WebSocket] = {}
+_connection_tokens: dict[str, str] = {}
 
 
 def _agent_for_token(token: str | None) -> str | None:
     if not token:
         return None
+    agent = _db_agent_for_token(store, token)
+    if agent:
+        return agent
     for agent, expected in TOKENS.items():
-        if hmac.compare_digest(token, expected):
+        if hmac.compare_digest(token, expected) and not is_revoked(store, agent):
             return agent
     return None
 
@@ -93,6 +111,8 @@ async def _webhook_retry_worker() -> None:
 @app.on_event("startup")
 async def _start_retry_worker() -> None:
     _spawn(_webhook_retry_worker())
+    _spawn(_token_recheck_worker())
+    _spawn(_batch_worker())
 
 
 
@@ -101,28 +121,107 @@ def _already_emitted(key: str) -> bool:
     return was_emitted(store, key)
 
 
+async def _deliver(agent: str, subs: list[dict[str, Any]],
+                   event: dict[str, Any]) -> None:
+    webhook_targets = [sub["delivery"] for sub in subs if _is_webhook(sub)]
+    daemon_matching = [sub for sub in subs if not _is_webhook(sub)]
+    if webhook_targets:
+        store.queue_delivery(f"{agent}#webhook", event["id"])
+        _spawn(_deliver_webhooks(agent, webhook_targets, event))
+    if daemon_matching:
+        store.queue_delivery(agent, event["id"])
+        ws = _connections.get(agent)
+        if ws is not None:
+            try:
+                await ws.send_json(event)
+            except Exception:
+                _connections.pop(agent, None)
+
+
+def _batch_policy(sub: dict[str, Any]) -> dict[str, Any] | None:
+    delivery = sub.get("delivery")
+    if isinstance(delivery, dict) and isinstance(delivery.get("batch"), dict):
+        return delivery["batch"]
+    return None
+
+
 async def _dispatch(event: dict[str, Any]) -> None:
     """Store one event and deliver it to matching subscriptions."""
     store.append(event)
     for agent, subs in SUBSCRIPTIONS.items():
-        matching = [sub for sub in subs if matches(sub, event)]
-        if not matching:
+        immediate: list[dict[str, Any]] = []
+        for sub in subs:
+            if sub.get("condition", {}).get("all"):
+                # Gate subscriptions see every event type in condition.all
+                # (filter still applies); delivery fires when it opens.
+                probe = dict(sub, events=sub["condition"]["all"])
+                # Verdict events always reach condition subscriptions so
+                # red can close a green gate (latest verdict wins).
+                if matches(probe, event) or event["type"] in (
+                        "pr.synchronized", "pr.ci_red", "pr.ci_green"):
+                    if condition_record(store, agent, sub, event):
+                        immediate.append(sub)
+                continue
+            if not matches(sub, event):
+                continue
+            if _batch_policy(sub):
+                batch_add(store, agent, sub, event)
+            else:
+                immediate.append(sub)
+        if immediate:
+            await _deliver(agent, immediate, event)
+
+
+async def _batch_worker() -> None:
+    """Flush batches whose max_wait or quiet_period elapsed."""
+    import time as _time
+    while True:
+        await asyncio.sleep(10)
+        try:
+            await _flush_batches(_time.time())
+        except Exception:
             continue
-        webhook_targets = [sub["delivery"] for sub in matching if _is_webhook(sub)]
-        daemon_matching = [sub for sub in matching if not _is_webhook(sub)]
-        if webhook_targets:
-            # Tracked separately from daemon delivery; runs in the
-            # background so the GitHub handler returns promptly.
-            store.queue_delivery(f"{agent}#webhook", event["id"])
-            _spawn(_deliver_webhooks(agent, webhook_targets, event))
-        if daemon_matching:
-            store.queue_delivery(agent, event["id"])
-            ws = _connections.get(agent)
-            if ws is not None:
-                try:
-                    await ws.send_json(event)
-                except Exception:
-                    _connections.pop(agent, None)
+
+
+async def _flush_batches(now: float) -> None:
+    for group in batch_due(store):
+        subs = [s for s in SUBSCRIPTIONS.get(group["agent"], [])
+                if s.get("name", "") == group["subscription"]]
+        if not subs:
+            batch_clear(store, group["agent"], group["subscription"],
+                        group["entity"])
+            continue
+        policy = _batch_policy(subs[0]) or {}
+        max_wait = parse_duration(policy.get("max_wait"))
+        quiet = parse_duration(policy.get("quiet_period"))
+        due = (max_wait is not None and now - group["first"] >= max_wait) or \
+              (quiet is not None and now - group["last"] >= quiet)
+        if not due:
+            continue
+        events = [e for e in (store.get_event(i) for i in group["event_ids"])
+                  if e]
+        if not events:
+            batch_clear(store, group["agent"], group["subscription"],
+                        group["entity"])
+            continue
+        batched = {
+            "id": uuid.uuid5(uuid.NAMESPACE_URL,
+                             "agent-hub:batch:" + ":".join(
+                                 [group["agent"], group["subscription"],
+                                  group["entity"]] + group["event_ids"])).hex,
+            "type": "batch",
+            "repo": events[-1].get("repo"),
+            "actor": events[-1].get("actor"),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "pr": events[-1].get("pr"),
+            "issue": events[-1].get("issue"),
+            "events": events,
+            "payload": {"raw": {}},
+        }
+        store.append(batched)
+        await _deliver(group["agent"], subs, batched)
+        batch_clear(store, group["agent"], group["subscription"],
+                    group["entity"])
 
 
 async def _reconcile_ci(event: dict[str, Any]) -> None:
@@ -253,6 +352,22 @@ async def _verify_review_request(event: dict[str, Any]) -> None:
         mark_emitted(store, f"review-requested:{repo}:{number}:{head}")
 
 
+
+async def _token_recheck_worker() -> None:
+    """Drop live connections whose token was revoked/rotated."""
+    while True:
+        await asyncio.sleep(30)
+        for agent, token in list(_connection_tokens.items()):
+            if _agent_for_token(token) != agent:
+                ws = _connections.pop(agent, None)
+                _connection_tokens.pop(agent, None)
+                if ws is not None:
+                    try:
+                        await ws.close(code=4401)
+                    except Exception:
+                        pass
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
@@ -298,6 +413,7 @@ async def subscribe(ws: WebSocket) -> None:
         return
     await ws.accept()
     _connections[agent] = ws
+    _connection_tokens[agent] = token
     try:
         for event in store.pending(agent):
             await ws.send_json(event)
@@ -310,3 +426,4 @@ async def subscribe(ws: WebSocket) -> None:
     finally:
         if _connections.get(agent) is ws:
             _connections.pop(agent, None)
+            _connection_tokens.pop(agent, None)

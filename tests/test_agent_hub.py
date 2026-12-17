@@ -178,7 +178,7 @@ def test_hub_imports_with_subscriptions_file(tmp_path):
 
     subs = {
         "daemon-agent": [{"events": ["pr.opened"], "delivery": "immediate"}],
-        "batch-agent": [{"events": ["pr.comment"],
+        "batch-agent": [{"name": "batch", "events": ["pr.comment"],
                          "delivery": {"batch": {"max_wait": "1h"}}}],
         "webhook-agent": [{"events": ["pr.opened"],
                            "delivery": {"kind": "webhook",
@@ -306,6 +306,112 @@ def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
     assert len(dispatched) == 1
 
 
+def test_token_issue_revoke(tmp_path):
+    from agent_hub.store import Store
+    from agent_hub.token_cli import agent_for_token, issue, revoke
+
+    store = Store(str(tmp_path / "tokens.db"))
+    token = issue(store, "sunny")
+    assert agent_for_token(store, token) == "sunny"
+    assert agent_for_token(store, "wrong") is None
+    # Reissue rotates.
+    token2 = issue(store, "sunny")
+    assert agent_for_token(store, token) is None
+    assert agent_for_token(store, token2) == "sunny"
+    assert revoke(store, "sunny") is True
+    assert agent_for_token(store, token2) is None
+
+
+def test_revoke_tombstone_blocks_env_fallback(tmp_path):
+    from agent_hub.store import Store
+    from agent_hub.token_cli import is_revoked, revoke
+
+    store = Store(str(tmp_path / "tomb.db"))
+    assert is_revoked(store, "sunny") is False
+    revoke(store, "sunny")
+    assert is_revoked(store, "sunny") is True
+def test_condition_all_gate_and_reset(tmp_path):
+    from agent_hub.conditions import condition_record
+    from agent_hub.store import Store
+
+    store = Store(str(tmp_path / "cond.db"))
+    sub = {"name": "review-queue",
+           "condition": {"all": ["pr.ci_green", "pr.review_requested"]}}
+
+    def ev(type_, sha="a" * 40):
+        return {"type": type_, "repo": "o/r",
+                "pr": {"number": 7, "head_sha": sha}}
+
+    assert condition_record(store, "sunny", sub, ev("pr.ci_green")) is False
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.review_requested")) is True
+    # Does not re-fire for the same head.
+    assert condition_record(store, "sunny", sub, ev("pr.ci_green")) is False
+    # Red after green closes the gate (latest verdict wins).
+    store2 = Store(str(tmp_path / "cond2.db"))
+    assert condition_record(store2, "sunny", sub, ev("pr.ci_green")) is False
+    assert condition_record(store2, "sunny", sub, ev("pr.ci_red")) is False
+    assert condition_record(store2, "sunny", sub,
+                            ev("pr.review_requested")) is False
+    assert condition_record(store2, "sunny", sub, ev("pr.ci_green")) is True
+    # New head resets.
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.synchronized", "b" * 40)) is False
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.review_requested", "b" * 40)) is False
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.ci_green", "b" * 40)) is True
+
+
+def test_batch_queue_and_duration(tmp_path):
+    from agent_hub.conditions import batch_add, batch_clear, batch_due, parse_duration
+    from agent_hub.store import Store
+
+    assert parse_duration("1h") == 3600
+    assert parse_duration("10m") == 600
+    store = Store(str(tmp_path / "batch.db"))
+    sub = {"name": "reviews"}
+    event = {"id": "e1", "type": "pr.comment", "repo": "o/r",
+             "pr": {"number": 7}}
+    batch_add(store, "sunny", sub, event)
+    groups = batch_due(store)
+    assert len(groups) == 1 and groups[0]["event_ids"] == ["e1"]
+    batch_clear(store, "sunny", "reviews", groups[0]["entity"])
+    assert batch_due(store) == []
+
+
+def test_dispatch_routes_red_to_condition_subs(tmp_path, monkeypatch):
+    import asyncio
+
+    import agent_hub.hub as hub
+    from agent_hub.store import Store
+
+    hub.store = Store(str(tmp_path / "dispatch.db"))
+    hub.SUBSCRIPTIONS = {"sunny": [{
+        "name": "review-queue",
+        "events": ["pr.ci_green"],
+        "filter": {"pr.labels_contains": "review:sunny"},
+        "condition": {"all": ["pr.ci_green", "pr.review_requested"]},
+    }]}
+    delivered = []
+
+    async def fake_deliver(agent, subs, event):
+        delivered.append(event["type"])
+
+    monkeypatch.setattr(hub, "_deliver", fake_deliver)
+    sha = "a" * 40
+
+    def ev(type_, eid):
+        return {"id": eid, "type": type_, "repo": "o/r",
+                "pr": {"number": 7, "head_sha": sha,
+                       "labels": ["review:sunny"]}}
+
+    asyncio.run(hub._dispatch(ev("pr.ci_green", "1")))
+    asyncio.run(hub._dispatch(ev("pr.ci_red", "2")))
+    asyncio.run(hub._dispatch(ev("pr.review_requested", "3")))
+    assert delivered == []  # red closed the gate
+    asyncio.run(hub._dispatch(ev("pr.ci_green", "4")))
+    assert delivered == ["pr.ci_green"]
 def test_github_delivery_dedup(tmp_path):
     from agent_hub.store import (Store, record_github_delivery,
                                  seen_github_delivery)
