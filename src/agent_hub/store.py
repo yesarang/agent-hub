@@ -75,14 +75,20 @@ def matches(subscription: dict[str, Any], event: dict[str, Any]) -> bool:
     if event["type"] not in subscription.get("events", []):
         return False
     for key, expected in subscription.get("filter", {}).items():
+        if key.endswith("labels_contains"):
+            container: Any = event
+            for part in key[: -len("labels_contains")].rstrip(".").split("."):
+                if not isinstance(container, dict):
+                    return False
+                container = container.get(part)
+            if expected not in (container or []):
+                return False
+            continue
         actual: Any = event
         for part in key.split("."):
             if not isinstance(actual, dict):
                 return False
             actual = actual.get(part)
-        if key.endswith("labels_contains"):
-            if expected not in (actual or []):
-                return False
         elif actual != expected:
             return False
     return True
