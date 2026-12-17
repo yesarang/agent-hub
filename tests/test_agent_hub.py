@@ -625,3 +625,53 @@ def test_dns_check_rejects_private_resolution(monkeypatch, tmp_path):
               json={"url": "https://evil.example.com/x", "secret": "s"},
               headers={"Authorization": "Bearer tok1"})
     assert r.status_code == 422
+
+
+def test_queued_flush_and_override(monkeypatch, tmp_path):
+    import json as _json
+    subs = tmp_path / "subs.json"
+    subs.write_text(_json.dumps({"grok": [{
+        "events": ["pr.comment"],
+        "delivery": {"kind": "webhook",
+                     "url": "https://static.example.com/x",
+                     "secret": "static-secret"}}]}))
+    monkeypatch.setenv("AGENT_HUB_SUBSCRIPTIONS", str(subs))
+    monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "hub5.db"))
+    monkeypatch.setenv("AGENT_HUB_TOKENS", '{"grok": "tok1"}')
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    delivered = []
+
+    async def fake_deliver(target, event, client=None):
+        delivered.append((target["url"], event["id"]))
+        return True
+    monkeypatch.setattr(hub, "deliver_webhook", fake_deliver)
+    hub.store.append({"id": "evt-q", "type": "pr.comment"})
+    hub.store.queue_delivery("grok", "evt-q")
+    hub.store.queue_delivery("grok#webhook", "evt-q")
+    from fastapi.testclient import TestClient
+    with TestClient(hub.app) as c:
+        h = {"Authorization": "Bearer tok1"}
+        c.put("/subscriptions/me/webhook",
+              json={"url": "https://example.com/dyn", "secret": "s1"},
+              headers=h)
+        import time
+        time.sleep(0.5)
+        # dynamic overrides static
+        assert hub._effective_subs("grok")[0]["delivery"]["url"] == \
+            "https://example.com/dyn"
+        assert delivered and all(
+            url == "https://example.com/dyn" for url, _ in delivered)
+        # rotation changes stored secret
+        c.put("/subscriptions/me/webhook",
+              json={"url": "https://example.com/dyn", "secret": "s2"},
+              headers=h)
+        assert hub._dynamic_webhooks["grok"]["secret"] == "s2"
+        # delete restores static
+        c.delete("/subscriptions/me/webhook", headers=h)
+        assert hub._effective_subs("grok")[0]["delivery"]["url"] == \
+            "https://static.example.com/x"
