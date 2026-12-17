@@ -99,7 +99,10 @@ webhook delivery target instead of the daemon path:
 - The hub POSTs the normalized event JSON (same schema as daemon
   delivery) with headers `X-Agent-Hub-Event` (type),
   `X-Agent-Hub-Delivery` (stable event id, for receiver-side
-  idempotency), and `X-Agent-Hub-Signature-256`
+  idempotency), and `X-Agent-Hub-Signature-256. A target may set `auth: "bearer"`
+to also send the secret itself as `Authorization: Bearer`
+(for receivers that authenticate that way); the target URL
+must be https, which is enforced at load`
   (`sha256=<HMAC-SHA256 of the raw body with the subscription secret>`).
 - Receivers verify by recomputing the HMAC over the raw request body
   and comparing in constant time, then deduplicate by delivery id.

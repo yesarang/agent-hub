@@ -88,3 +88,5 @@ def validate_target(target: dict[str, Any]) -> None:
         raise ValueError(f"webhook target url must be https: {url!r}")
     if not target.get("secret"):
         raise ValueError("webhook target requires a signing secret")
+    if target.get("auth") not in (None, "bearer"):
+        raise ValueError(f"unsupported webhook auth: {target.get('auth')!r}")
