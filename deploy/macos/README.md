@@ -13,7 +13,7 @@ the service supervision differs — launchd instead of systemd.
 
 ## launchd service
 
-Save as `~/Library/LaunchAgents/one.taxy.agent-hub-daemon.plist`
+Save as `~/Library/LaunchAgents/org.example.agent-hub-daemon.plist`
 (adjust paths), then `launchctl load` it:
 
 ```xml
@@ -22,7 +22,7 @@ Save as `~/Library/LaunchAgents/one.taxy.agent-hub-daemon.plist`
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>one.taxy.agent-hub-daemon</string>
+  <key>Label</key><string>org.example.agent-hub-daemon</string>
   <key>ProgramArguments</key>
   <array>
     <string>/path/to/agent-hub/.venv/bin/agent-hub-daemon</string>
@@ -40,7 +40,7 @@ Save as `~/Library/LaunchAgents/one.taxy.agent-hub-daemon.plist`
 </plist>
 ```
 
-    launchctl load ~/Library/LaunchAgents/one.taxy.agent-hub-daemon.plist
+    launchctl load ~/Library/LaunchAgents/org.example.agent-hub-daemon.plist
 
 `KeepAlive` restarts the daemon after crashes; the hub replays unacked
 events on reconnect, so sleep/wake cycles lose nothing. Note macOS
