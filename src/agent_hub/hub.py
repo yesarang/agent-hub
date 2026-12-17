@@ -32,11 +32,22 @@ if _subs_path and os.path.exists(_subs_path):
     SUBSCRIPTIONS = json.loads(open(_subs_path).read())
     for _agent, _subs in SUBSCRIPTIONS.items():
         for _sub in _subs:
-            _delivery = _sub.get("delivery", {})
-            if _delivery.get("kind") == "webhook":
-                validate_target(_delivery)  # https + secret required
+            if _is_webhook(_sub):
+                validate_target(_sub["delivery"])  # https + secret required
 
 _connections: dict[str, WebSocket] = {}
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _is_webhook(sub: dict[str, Any]) -> bool:
+    delivery = sub.get("delivery")
+    return isinstance(delivery, dict) and delivery.get("kind") == "webhook"
+
+
+def _spawn(coro: Any) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 def _agent_for_token(token: str | None) -> str | None:
@@ -64,8 +75,7 @@ async def _webhook_retry_worker() -> None:
             agent = key[: -len("#webhook")]
             targets = [
                 sub["delivery"] for sub in SUBSCRIPTIONS.get(agent, [])
-                if sub.get("delivery", {}).get("kind") == "webhook"
-                and matches(sub, event)
+                if _is_webhook(sub) and matches(sub, event)
             ]
             if targets:
                 await _deliver_webhooks(agent, targets, event)
@@ -73,7 +83,7 @@ async def _webhook_retry_worker() -> None:
 
 @app.on_event("startup")
 async def _start_retry_worker() -> None:
-    asyncio.create_task(_webhook_retry_worker())
+    _spawn(_webhook_retry_worker())
 
 
 @app.get("/healthz")
@@ -105,18 +115,17 @@ async def github_webhook(
                 continue
             webhook_targets = [
                 sub["delivery"] for sub in matching
-                if sub.get("delivery", {}).get("kind") == "webhook"
+                if _is_webhook(sub)
             ]
             daemon_matching = [
                 sub for sub in matching
-                if sub.get("delivery", {}).get("kind") != "webhook"
+                if not _is_webhook(sub)
             ]
             if webhook_targets:
                 # Tracked separately from daemon delivery; runs in the
                 # background so the GitHub handler returns promptly.
                 store.queue_delivery(f"{agent}#webhook", event["id"])
-                asyncio.create_task(
-                    _deliver_webhooks(agent, webhook_targets, event))
+                _spawn(_deliver_webhooks(agent, webhook_targets, event))
             if daemon_matching:
                 store.queue_delivery(agent, event["id"])
                 ws = _connections.get(agent)

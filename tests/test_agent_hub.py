@@ -158,3 +158,13 @@ def test_webhook_target_validation_and_pending_retry(tmp_path):
     assert pending_for_suffix(store, "#webhook") == []
     # Daemon delivery for the same agent is tracked separately.
     assert [e["id"] for e in store.pending("grok")] == ["evt9"]
+
+
+def test_string_and_batch_delivery_do_not_break_hub():
+    from agent_hub.hub import _is_webhook
+
+    assert _is_webhook({"delivery": "immediate"}) is False
+    assert _is_webhook({"delivery": {"batch": {"max_wait": "1h"}}}) is False
+    assert _is_webhook({"delivery": {"kind": "webhook", "url": "https://x",
+                                      "secret": "s"}}) is True
+    assert _is_webhook({}) is False
