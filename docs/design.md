@@ -159,7 +159,15 @@ reliable if both are unambiguous, so they are defined exactly.
   of check runs for that SHA (GitHub API) before emitting anything.
 - `pr.ci_green` is emitted once per head SHA, when every required check
   has completed with `success`, `skipped`, or `neutral`. Optional jobs
-  that are `skipped` do not block green.
+  that are `skipped` do not block green. Checks still `queued` or
+  `in_progress` keep the SHA pending: neither green nor red is emitted
+  for them.
+- The "required" set is the branch-protection required status checks for
+  the PR's base branch. If branch protection defines none, every check
+  run reported for the SHA counts as required. A required check that
+  never reports keeps the SHA pending (no green); a SHA with no checks
+  at all and no required set is green once the PR is otherwise ready,
+  because there is nothing to wait for.
 - `pr.ci_red` is emitted once per head SHA as soon as any required check
   completes with `failure`, `timed_out`, or `action_required`. It does
   not wait for the remaining checks.
@@ -176,7 +184,7 @@ reliable if both are unambiguous, so they are defined exactly.
 
 - Emitted only from a PR comment whose body contains the exact line
   `Review requested on <head SHA>`, where `<head SHA>` is the full
-  40-character SHA or an unambiguous short prefix (at least 7 chars) of
+  40-character SHA or a short prefix (at least 7 chars) of
   the PR's current head SHA at comment time.
 - The named SHA must equal the current head. A request naming an older
   head is recorded as a plain `pr.comment` and does not satisfy any gate.
