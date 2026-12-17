@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-REVIEW_REQUESTED_RE = re.compile(r"Review requested on ([0-9a-f]{7,40})")
+REVIEW_REQUESTED_RE = re.compile(r"^Review requested on ([0-9a-f]{7,40})$", re.MULTILINE)
 
 
 def _base(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -158,6 +158,7 @@ def normalize(github_event: str, payload: dict[str, Any]) -> list[dict[str, Any]
             "conclusion": run.get("conclusion"),
             "head_sha": run.get("head_sha"),
             "url": run.get("html_url"),
+            "pr_numbers": [pr.get("number") for pr in run.get("pull_requests", [])],
         }
         events.append(event)
 

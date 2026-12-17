@@ -196,3 +196,111 @@ def test_hub_imports_with_subscriptions_file(tmp_path):
         capture_output=True, text=True, env=env)
     assert result.returncode == 0, result.stderr
     assert "ok" in result.stdout
+
+
+def test_evaluate_ci_rules():
+    from agent_hub.ci import evaluate_ci
+
+    def run(name, status="completed", conclusion="success", rid=1):
+        return {"name": name, "status": status, "conclusion": conclusion, "id": rid}
+
+    assert evaluate_ci([]) == "green"
+    assert evaluate_ci([run("a"), run("b", conclusion="skipped")]) == "green"
+    assert evaluate_ci([run("a"), run("b", status="in_progress",
+                                     conclusion=None)]) is None
+    assert evaluate_ci([run("a", conclusion="failure")]) == "red"
+    assert evaluate_ci([run("a", conclusion="cancelled")]) == "red"
+    # Superseded cancelled run ignored when a newer run succeeds.
+    assert evaluate_ci([run("a", conclusion="cancelled", rid=1),
+                        run("a", rid=2)]) == "green"
+    # Required check that never reports keeps pending.
+    assert evaluate_ci([run("a")], required={"a", "b"}) is None
+    # Optional failure does not block when required set is named.
+    assert evaluate_ci([run("a"), run("opt", conclusion="failure")],
+                       required={"a"}) == "green"
+
+
+def test_mark_emitted_once(tmp_path):
+    from agent_hub.store import Store, mark_emitted
+
+    store = Store(str(tmp_path / "emitted.db"))
+    assert mark_emitted(store, "ci:o/r:1:abc:green") is True
+    assert mark_emitted(store, "ci:o/r:1:abc:green") is False
+    assert mark_emitted(store, "ci:o/r:2:abc:green") is True
+
+
+def test_review_requested_exact_line():
+    from agent_hub.normalize import normalize
+
+    def payload(body):
+        return {
+            "action": "created",
+            "repository": {"full_name": "o/r"},
+            "sender": {"login": "builder"},
+            "issue": {"number": 7, "pull_request": {"url": "x"}},
+            "comment": {"body": body, "user": {"login": "builder"},
+                        "html_url": "x"},
+        }
+
+    types = [e["type"] for e in normalize(
+        "issue_comment", payload("Review requested on abc1234"))]
+    assert types == ["pr.comment", "pr.review_requested"]
+    types = [e["type"] for e in normalize(
+        "issue_comment", payload("please review, CI green soon"))]
+    assert types == ["pr.comment"]
+
+
+def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
+    import asyncio
+    import json as jsonlib
+
+    import httpx
+
+    import agent_hub.hub as hub
+    from agent_hub.store import Store
+
+    monkeypatch.setenv("AGENT_HUB_GITHUB_TOKEN", "test-token")
+    hub.store = Store(str(tmp_path / "hub.db"))
+    dispatched = []
+
+    async def fake_dispatch(event):
+        dispatched.append(event)
+
+    monkeypatch.setattr(hub, "_dispatch", fake_dispatch)
+
+    sha = "a" * 40
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={
+                "total_count": 1,
+                "check_runs": [{"name": "ci", "status": "completed",
+                                "conclusion": "success", "id": 1}]})
+        if path.endswith("/pulls/7"):
+            return httpx.Response(200, json={
+                "number": 7, "title": "T", "html_url": "https://x/7",
+                "user": {"login": "builder"},
+                "head": {"sha": sha}, "base": {"ref": "main"},
+                "labels": [{"name": "review:sunny"}]})
+        if "required_status_checks" in path:
+            return httpx.Response(404)
+        return httpx.Response(500)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        hub.httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+
+    event = {"type": "ci.completed", "repo": "o/r", "actor": "ci",
+             "ci": {"head_sha": sha, "pr_numbers": [7]},
+             "payload": {"raw": {}}}
+    asyncio.run(hub._reconcile_ci(event))
+    assert len(dispatched) == 1
+    synthetic = dispatched[0]
+    assert synthetic["type"] == "pr.ci_green"
+    assert synthetic["pr"]["author"] == "builder"
+    assert synthetic["pr"]["labels"] == ["review:sunny"]
+    # Second reconcile for the same SHA does not re-emit.
+    asyncio.run(hub._reconcile_ci(event))
+    assert len(dispatched) == 1

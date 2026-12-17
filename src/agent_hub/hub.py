@@ -6,22 +6,29 @@ Env:
   AGENT_HUB_WEBHOOK_SECRET  GitHub webhook HMAC secret (optional in dev)
   AGENT_HUB_TOKENS          JSON map of agent name -> bearer token
   AGENT_HUB_SUBSCRIPTIONS   Path to subscriptions JSON file
+  AGENT_HUB_GITHUB_TOKEN    GitHub API token for CI reconciliation
+                            (read-only checks + branch protection)
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import uuid
 import hmac
 import json
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 
+import httpx
+
+from .ci import evaluate_ci
 from .normalize import normalize
 from .webhook_delivery import deliver_webhook, validate_target
-from .store import Store, matches, pending_for_suffix
+from .store import Store, mark_emitted, matches, pending_for_suffix
 
 app = FastAPI(title="agent-hub")
 store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
@@ -87,6 +94,164 @@ async def _start_retry_worker() -> None:
     _spawn(_webhook_retry_worker())
 
 
+
+def _already_emitted(key: str) -> bool:
+    from .store import was_emitted
+    return was_emitted(store, key)
+
+
+async def _dispatch(event: dict[str, Any]) -> None:
+    """Store one event and deliver it to matching subscriptions."""
+    store.append(event)
+    for agent, subs in SUBSCRIPTIONS.items():
+        matching = [sub for sub in subs if matches(sub, event)]
+        if not matching:
+            continue
+        webhook_targets = [sub["delivery"] for sub in matching if _is_webhook(sub)]
+        daemon_matching = [sub for sub in matching if not _is_webhook(sub)]
+        if webhook_targets:
+            # Tracked separately from daemon delivery; runs in the
+            # background so the GitHub handler returns promptly.
+            store.queue_delivery(f"{agent}#webhook", event["id"])
+            _spawn(_deliver_webhooks(agent, webhook_targets, event))
+        if daemon_matching:
+            store.queue_delivery(agent, event["id"])
+            ws = _connections.get(agent)
+            if ws is not None:
+                try:
+                    await ws.send_json(event)
+                except Exception:
+                    _connections.pop(agent, None)
+
+
+async def _reconcile_ci(event: dict[str, Any]) -> None:
+    """Emit pr.ci_green/pr.ci_red once per (PR, head SHA) (design 6.1).
+
+    Reconciles against the full check-run set for the SHA. If the set
+    cannot be fetched, emits nothing; the next CI event retries.
+    """
+    token = os.environ.get("AGENT_HUB_GITHUB_TOKEN")
+    repo = event.get("repo")
+    sha = event.get("ci", {}).get("head_sha")
+    if not token or not repo or not sha:
+        return
+    headers = {"Authorization": f"Bearer {token}",
+               "Accept": "application/vnd.github+json"}
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            check_runs: list[dict[str, Any]] = []
+            page = 1
+            while True:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs",
+                    headers=headers, params={"per_page": 100, "page": page})
+                resp.raise_for_status()
+                body = resp.json()
+                check_runs.extend(body.get("check_runs", []))
+                if not body.get("check_runs") or \
+                        len(check_runs) >= body.get("total_count", 0):
+                    break
+                page += 1
+            if not check_runs:
+                return  # CI-triggered: empty set is API lag, not "no checks"
+            pr_numbers = event.get("ci", {}).get("pr_numbers") or []
+            if not pr_numbers:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/commits/{sha}/pulls",
+                    headers=headers)
+                resp.raise_for_status()
+                pr_numbers = [pr["number"] for pr in resp.json()]
+            for number in pr_numbers:
+                pr_resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/pulls/{number}",
+                    headers=headers)
+                pr_resp.raise_for_status()
+                pr = pr_resp.json()
+                if pr.get("head", {}).get("sha") != sha:
+                    continue  # stale SHA for this PR
+                required: set[str] | None = None
+                base = pr.get("base", {}).get("ref")
+                if base:
+                    prot = await client.get(
+                        f"https://api.github.com/repos/{repo}/branches/{base}"
+                        "/protection/required_status_checks",
+                        headers=headers)
+                    if prot.status_code == 200:
+                        required = set(prot.json().get("contexts", []))
+                    elif prot.status_code == 404:
+                        required = None  # no protection: every check required
+                    else:
+                        return  # cannot fetch: emit nothing (design 6.1)
+                verdict = evaluate_ci(check_runs, required)
+                if verdict is None:
+                    continue
+                synthetic = {
+                    "id": uuid.uuid5(uuid.NAMESPACE_URL,
+                                     f"agent-hub:ci:{repo}:{number}:{sha}:{verdict}").hex,
+                    "type": f"pr.ci_{verdict}",
+                    "repo": repo,
+                    "actor": event.get("actor"),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "pr": {
+                        "number": number,
+                        "author": pr.get("user", {}).get("login"),
+                        "head_sha": sha,
+                        "labels": [label.get("name") for label in pr.get("labels", [])],
+                        "title": pr.get("title"),
+                        "url": pr.get("html_url"),
+                    },
+                    "ci": {"head_sha": sha, "conclusion": verdict},
+                    "payload": {"raw": event.get("payload", {}).get("raw", {})},
+                }
+                # Dispatch first, then mark: deterministic id makes a
+                # crash between them a harmless redispatch, never a loss.
+                if not _already_emitted(f"ci:{repo}:{number}:{sha}:{verdict}"):
+                    await _dispatch(synthetic)
+                    mark_emitted(store, f"ci:{repo}:{number}:{sha}:{verdict}")
+    except httpx.HTTPError:
+        return
+
+
+
+async def _verify_review_request(event: dict[str, Any]) -> None:
+    """Dispatch pr.review_requested only if it names the current head.
+
+    Design 6.1: a request naming an older head is a plain comment, and
+    only one review_requested fires per (PR, head SHA).
+    """
+    token = os.environ.get("AGENT_HUB_GITHUB_TOKEN")
+    repo = event.get("repo")
+    number = event.get("pr", {}).get("number")
+    named = event.get("pr", {}).get("head_sha", "")
+    if not token or not repo or not number or not named:
+        return
+    headers = {"Authorization": f"Bearer {token}",
+               "Accept": "application/vnd.github+json"}
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo}/pulls/{number}",
+                headers=headers)
+            resp.raise_for_status()
+            pr = resp.json()
+    except httpx.HTTPError:
+        return
+    head = pr.get("head", {}).get("sha", "")
+    if not head.startswith(named):
+        return
+    event["pr"] = {
+        "number": number,
+        "author": pr.get("user", {}).get("login"),
+        "head_sha": head,
+        "labels": [label.get("name") for label in pr.get("labels", [])],
+        "title": pr.get("title"),
+        "url": pr.get("html_url"),
+    }
+    if not _already_emitted(f"review-requested:{repo}:{number}:{head}"):
+        await _dispatch(event)
+        mark_emitted(store, f"review-requested:{repo}:{number}:{head}")
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
@@ -109,32 +274,12 @@ async def github_webhook(
     payload = json.loads(body)
     events = normalize(x_github_event, payload)
     for event in events:
-        store.append(event)
-        for agent, subs in SUBSCRIPTIONS.items():
-            matching = [sub for sub in subs if matches(sub, event)]
-            if not matching:
-                continue
-            webhook_targets = [
-                sub["delivery"] for sub in matching
-                if _is_webhook(sub)
-            ]
-            daemon_matching = [
-                sub for sub in matching
-                if not _is_webhook(sub)
-            ]
-            if webhook_targets:
-                # Tracked separately from daemon delivery; runs in the
-                # background so the GitHub handler returns promptly.
-                store.queue_delivery(f"{agent}#webhook", event["id"])
-                _spawn(_deliver_webhooks(agent, webhook_targets, event))
-            if daemon_matching:
-                store.queue_delivery(agent, event["id"])
-                ws = _connections.get(agent)
-                if ws is not None:
-                    try:
-                        await ws.send_json(event)
-                    except Exception:
-                        _connections.pop(agent, None)
+        if event["type"] == "pr.review_requested":
+            _spawn(_verify_review_request(event))
+            continue
+        await _dispatch(event)
+        if event["type"] == "ci.completed":
+            _spawn(_reconcile_ci(event))
     return {"events": [e["type"] for e in events]}
 
 
