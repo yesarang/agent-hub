@@ -29,7 +29,8 @@ from .ci import evaluate_ci
 from .normalize import normalize
 from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
 from .webhook_delivery import deliver_webhook, validate_target
-from .store import Store, mark_emitted, matches, pending_for_suffix
+from .store import (Store, mark_emitted, matches, pending_for_suffix,
+                    record_github_delivery, seen_github_delivery)
 
 app = FastAPI(title="agent-hub")
 store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
@@ -284,6 +285,7 @@ async def github_webhook(
     request: Request,
     x_github_event: str = Header(...),
     x_hub_signature_256: str | None = Header(None),
+    x_github_delivery: str | None = Header(None),
 ) -> dict[str, Any]:
     body = await request.body()
     secret = os.environ.get("AGENT_HUB_WEBHOOK_SECRET")
@@ -293,6 +295,8 @@ async def github_webhook(
             x_hub_signature_256, f"sha256={digest}"
         ):
             raise HTTPException(status_code=401, detail="bad signature")
+    if x_github_delivery and seen_github_delivery(store, x_github_delivery):
+        return {"events": [], "duplicate": True}
     payload = json.loads(body)
     events = normalize(x_github_event, payload)
     for event in events:
@@ -302,6 +306,8 @@ async def github_webhook(
         await _dispatch(event)
         if event["type"] == "ci.completed":
             _spawn(_reconcile_ci(event))
+    if x_github_delivery:
+        record_github_delivery(store, x_github_delivery)
     return {"events": [e["type"] for e in events]}
 
 

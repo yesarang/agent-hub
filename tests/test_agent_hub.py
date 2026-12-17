@@ -330,3 +330,12 @@ def test_revoke_tombstone_blocks_env_fallback(tmp_path):
     assert is_revoked(store, "sunny") is False
     revoke(store, "sunny")
     assert is_revoked(store, "sunny") is True
+def test_github_delivery_dedup(tmp_path):
+    from agent_hub.store import (Store, record_github_delivery,
+                                 seen_github_delivery)
+
+    store = Store(str(tmp_path / "dedup.db"))
+    assert seen_github_delivery(store, "delivery-1") is False
+    record_github_delivery(store, "delivery-1")
+    assert seen_github_delivery(store, "delivery-1") is True
+    assert seen_github_delivery(store, "delivery-2") is False
