@@ -608,3 +608,20 @@ def test_cross_agent_isolation(monkeypatch, tmp_path):
               headers={"Authorization": "Bearer tok1"})
     assert r.json()["url"] == "https://example.com/g"
     assert hub._dynamic_webhooks["grok"]["secret"] == "sg"
+
+
+def test_dns_check_rejects_private_resolution(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "hub4.db"))
+    monkeypatch.setenv("AGENT_HUB_TOKENS", '{"grok": "tok1"}')
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("10.0.0.9", 443))])
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    from fastapi.testclient import TestClient
+    c = TestClient(hub.app)
+    r = c.put("/subscriptions/me/webhook",
+              json={"url": "https://evil.example.com/x", "secret": "s"},
+              headers={"Authorization": "Bearer tok1"})
+    assert r.status_code == 422

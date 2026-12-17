@@ -292,6 +292,5 @@ Review checklist for any state write near an effect:
 Self-registered webhook targets (`PUT /subscriptions/me/webhook`,
 authenticated with the agent token) override the static subscription
 delivery for that agent and persist in the hub database. Deleting the
-dynamic target reverts to the static configuration. Note: host
-validation rejects local/private literal addresses; DNS-rebinding
-protection (resolve-time checks) is a follow-up.
+dynamic target reverts to the static configuration. Host validation rejects local/private literal addresses and hosts
+resolving to non-public addresses at registration.
