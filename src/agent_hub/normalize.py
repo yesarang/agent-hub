@@ -71,7 +71,14 @@ def normalize(github_event: str, payload: dict[str, Any]) -> list[dict[str, Any]
         is_pr = "pull_request" in payload["issue"]
         event = _base("pr.comment" if is_pr else "issue.comment", payload)
         if is_pr:
-            event["pr"] = {"number": payload["issue"].get("number")}
+            issue = payload["issue"]
+            event["pr"] = {
+                "number": issue.get("number"),
+                "author": issue.get("user", {}).get("login"),
+                "labels": [label.get("name") for label in issue.get("labels", [])],
+                "title": issue.get("title"),
+                "url": issue.get("html_url"),
+            }
         else:
             _issue_fields(event, payload["issue"])
         event["comment"] = {
