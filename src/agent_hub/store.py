@@ -1,0 +1,85 @@
+"""SQLite event log + subscription matching for agent-hub."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from typing import Any
+
+
+class Store:
+    def __init__(self, path: str = "agent-hub.db") -> None:
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._lock = threading.Lock()
+        with self._lock:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    id TEXT UNIQUE NOT NULL,
+                    type TEXT NOT NULL,
+                    repo TEXT,
+                    body TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS deliveries (
+                    agent TEXT NOT NULL,
+                    event_id TEXT NOT NULL,
+                    acked INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (agent, event_id)
+                );
+                """
+            )
+            self._conn.commit()
+
+    def append(self, event: dict[str, Any]) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO events (id, type, repo, body) VALUES (?,?,?,?)",
+                (event["id"], event["type"], event.get("repo"), json.dumps(event)),
+            )
+            self._conn.commit()
+            return cur.lastrowid or 0
+
+    def queue_delivery(self, agent: str, event_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO deliveries (agent, event_id) VALUES (?,?)",
+                (agent, event_id),
+            )
+            self._conn.commit()
+
+    def pending(self, agent: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT e.body FROM deliveries d JOIN events e ON e.id = d.event_id
+                   WHERE d.agent = ? AND d.acked = 0 ORDER BY e.seq""",
+                (agent,),
+            ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def ack(self, agent: str, event_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE deliveries SET acked = 1 WHERE agent = ? AND event_id = ?",
+                (agent, event_id),
+            )
+            self._conn.commit()
+
+
+def matches(subscription: dict[str, Any], event: dict[str, Any]) -> bool:
+    """Simple subscription match: event type + flat filter fields."""
+    if event["type"] not in subscription.get("events", []):
+        return False
+    for key, expected in subscription.get("filter", {}).items():
+        actual: Any = event
+        for part in key.split("."):
+            if not isinstance(actual, dict):
+                return False
+            actual = actual.get(part)
+        if key.endswith("labels_contains"):
+            if expected not in (actual or []):
+                return False
+        elif actual != expected:
+            return False
+    return True
