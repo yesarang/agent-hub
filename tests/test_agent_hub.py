@@ -248,3 +248,59 @@ def test_review_requested_exact_line():
     types = [e["type"] for e in normalize(
         "issue_comment", payload("please review, CI green soon"))]
     assert types == ["pr.comment"]
+
+
+def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
+    import asyncio
+    import json as jsonlib
+
+    import httpx
+
+    import agent_hub.hub as hub
+    from agent_hub.store import Store
+
+    monkeypatch.setenv("AGENT_HUB_GITHUB_TOKEN", "test-token")
+    hub.store = Store(str(tmp_path / "hub.db"))
+    dispatched = []
+
+    async def fake_dispatch(event):
+        dispatched.append(event)
+
+    monkeypatch.setattr(hub, "_dispatch", fake_dispatch)
+
+    sha = "a" * 40
+
+    def handler(request):
+        path = request.url.path
+        if path.endswith("/check-runs"):
+            return httpx.Response(200, json={
+                "total_count": 1,
+                "check_runs": [{"name": "ci", "status": "completed",
+                                "conclusion": "success", "id": 1}]})
+        if path.endswith("/pulls/7"):
+            return httpx.Response(200, json={
+                "number": 7, "title": "T", "html_url": "https://x/7",
+                "user": {"login": "builder"},
+                "head": {"sha": sha}, "base": {"ref": "main"},
+                "labels": [{"name": "review:sunny"}]})
+        if "required_status_checks" in path:
+            return httpx.Response(404)
+        return httpx.Response(500)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        hub.httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler)))
+
+    event = {"type": "ci.completed", "repo": "o/r", "actor": "ci",
+             "ci": {"head_sha": sha, "pr_numbers": [7]},
+             "payload": {"raw": {}}}
+    asyncio.run(hub._reconcile_ci(event))
+    assert len(dispatched) == 1
+    synthetic = dispatched[0]
+    assert synthetic["type"] == "pr.ci_green"
+    assert synthetic["pr"]["author"] == "builder"
+    assert synthetic["pr"]["labels"] == ["review:sunny"]
+    # Second reconcile for the same SHA does not re-emit.
+    asyncio.run(hub._reconcile_ci(event))
+    assert len(dispatched) == 1
