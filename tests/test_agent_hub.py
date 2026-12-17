@@ -572,3 +572,39 @@ def test_dynamic_webhook_persistence_and_override(monkeypatch, tmp_path):
         "https://example.com/b"
     # dynamic-only default events non-empty
     assert hub._effective_subs("grok")[0]["events"]
+
+
+def test_ssrf_literal_variants():
+    from agent_hub.webhook_delivery import validate_target
+    for url in ("https://2130706433/hook", "https://0x7f000001/hook",
+                "https://foo.localhost/hook", "https://localhost./hook",
+                "https://100.64.0.1/hook"):
+        try:
+            validate_target({"url": url, "secret": "s"})
+            raise AssertionError(url)
+        except ValueError:
+            pass
+
+
+def test_cross_agent_isolation(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "hub3.db"))
+    monkeypatch.setenv("AGENT_HUB_TOKENS",
+                       '{"grok": "tok1", "sunny": "tok2"}')
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    from fastapi.testclient import TestClient
+    c = TestClient(hub.app)
+    c.put("/subscriptions/me/webhook",
+          json={"url": "https://example.com/g", "secret": "sg"},
+          headers={"Authorization": "Bearer tok1"})
+    # sunny deleting own (none) must not affect grok
+    c.delete("/subscriptions/me/webhook",
+             headers={"Authorization": "Bearer tok2"})
+    r = c.get("/subscriptions/me",
+              headers={"Authorization": "Bearer tok1"})
+    assert r.json()["url"] == "https://example.com/g"
+    assert hub._dynamic_webhooks["grok"]["secret"] == "sg"
