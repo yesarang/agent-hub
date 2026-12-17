@@ -306,6 +306,30 @@ def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
     assert len(dispatched) == 1
 
 
+def test_token_issue_revoke(tmp_path):
+    from agent_hub.store import Store
+    from agent_hub.token_cli import agent_for_token, issue, revoke
+
+    store = Store(str(tmp_path / "tokens.db"))
+    token = issue(store, "sunny")
+    assert agent_for_token(store, token) == "sunny"
+    assert agent_for_token(store, "wrong") is None
+    # Reissue rotates.
+    token2 = issue(store, "sunny")
+    assert agent_for_token(store, token) is None
+    assert agent_for_token(store, token2) == "sunny"
+    assert revoke(store, "sunny") is True
+    assert agent_for_token(store, token2) is None
+
+
+def test_revoke_tombstone_blocks_env_fallback(tmp_path):
+    from agent_hub.store import Store
+    from agent_hub.token_cli import is_revoked, revoke
+
+    store = Store(str(tmp_path / "tomb.db"))
+    assert is_revoked(store, "sunny") is False
+    revoke(store, "sunny")
+    assert is_revoked(store, "sunny") is True
 def test_condition_all_gate_and_reset(tmp_path):
     from agent_hub.conditions import condition_record
     from agent_hub.store import Store
