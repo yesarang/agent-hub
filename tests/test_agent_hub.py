@@ -133,6 +133,7 @@ def test_webhook_delivery_signing_and_retry():
     assert len(calls) == 3
     assert calls[0].headers["X-Agent-Hub-Delivery"] == "evt1"
     assert calls[0].headers["X-Agent-Hub-Signature-256"] == expected
+    assert calls[0].headers["X-Hub-Signature-256"] == expected
 
 
 def test_webhook_target_validation_and_pending_retry(tmp_path):
