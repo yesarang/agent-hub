@@ -304,3 +304,19 @@ def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
     # Second reconcile for the same SHA does not re-emit.
     asyncio.run(hub._reconcile_ci(event))
     assert len(dispatched) == 1
+
+
+def test_token_issue_revoke(tmp_path):
+    from agent_hub.store import Store
+    from agent_hub.token_cli import agent_for_token, issue, revoke
+
+    store = Store(str(tmp_path / "tokens.db"))
+    token = issue(store, "sunny")
+    assert agent_for_token(store, token) == "sunny"
+    assert agent_for_token(store, "wrong") is None
+    # Reissue rotates.
+    token2 = issue(store, "sunny")
+    assert agent_for_token(store, token) is None
+    assert agent_for_token(store, token2) == "sunny"
+    assert revoke(store, "sunny") is True
+    assert agent_for_token(store, token2) is None

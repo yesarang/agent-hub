@@ -27,6 +27,7 @@ import httpx
 
 from .ci import evaluate_ci
 from .normalize import normalize
+from .token_cli import agent_for_token as _db_agent_for_token
 from .webhook_delivery import deliver_webhook, validate_target
 from .store import Store, mark_emitted, matches, pending_for_suffix
 
@@ -61,6 +62,9 @@ _connections: dict[str, WebSocket] = {}
 def _agent_for_token(token: str | None) -> str | None:
     if not token:
         return None
+    agent = _db_agent_for_token(store, token)
+    if agent:
+        return agent
     for agent, expected in TOKENS.items():
         if hmac.compare_digest(token, expected):
             return agent

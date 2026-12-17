@@ -1,0 +1,88 @@
+"""Agent token issue/revoke CLI.
+
+Usage:
+  agent-hub-token issue <agent>    # prints the token once
+  agent-hub-token revoke <agent>
+  agent-hub-token list
+
+Tokens are stored hashed (SHA-256) in the hub SQLite DB
+(AGENT_HUB_DB, default agent-hub.db). The hub checks the DB on each
+connection, so issue/revoke take effect without a restart. Env tokens
+(AGENT_HUB_TOKENS) remain as a bootstrap fallback.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import secrets
+import sys
+
+from .store import Store
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _ensure_table(store: Store) -> None:
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS agent_tokens ("
+            " agent TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+        store._conn.commit()
+
+
+def issue(store: Store, agent: str) -> str:
+    _ensure_table(store)
+    token = secrets.token_urlsafe(32)
+    with store._lock:
+        store._conn.execute(
+            "INSERT INTO agent_tokens (agent, token_hash) VALUES (?,?)"
+            " ON CONFLICT(agent) DO UPDATE SET token_hash=excluded.token_hash",
+            (agent, hash_token(token)))
+        store._conn.commit()
+    return token
+
+
+def revoke(store: Store, agent: str) -> bool:
+    _ensure_table(store)
+    with store._lock:
+        cur = store._conn.execute(
+            "DELETE FROM agent_tokens WHERE agent = ?", (agent,))
+        store._conn.commit()
+        return cur.rowcount == 1
+
+
+def agent_for_token(store: Store, token: str) -> str | None:
+    _ensure_table(store)
+    with store._lock:
+        row = store._conn.execute(
+            "SELECT agent FROM agent_tokens WHERE token_hash = ?",
+            (hash_token(token),)).fetchone()
+    return row[0] if row else None
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = argv if argv is not None else sys.argv[1:]
+    store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
+    if len(argv) == 2 and argv[0] == "issue":
+        print(issue(store, argv[1]))
+        return 0
+    if len(argv) == 2 and argv[0] == "revoke":
+        print("revoked" if revoke(store, argv[1]) else "no such agent")
+        return 0
+    if argv == ["list"]:
+        _ensure_table(store)
+        with store._lock:
+            rows = store._conn.execute(
+                "SELECT agent FROM agent_tokens ORDER BY agent").fetchall()
+        for (agent,) in rows:
+            print(agent)
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
