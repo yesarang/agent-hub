@@ -107,3 +107,10 @@ def mark_emitted(store: Store, key: str) -> bool:
             "INSERT OR IGNORE INTO emitted (key) VALUES (?)", (key,))
         store._conn.commit()
         return cur.rowcount == 1
+
+
+def was_emitted(store: Store, key: str) -> bool:
+    with store._lock:
+        row = store._conn.execute(
+            "SELECT 1 FROM emitted WHERE key = ?", (key,)).fetchone()
+    return row is not None

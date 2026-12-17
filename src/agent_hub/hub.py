@@ -95,6 +95,11 @@ async def _start_retry_worker() -> None:
 
 
 
+def _already_emitted(key: str) -> bool:
+    from .store import was_emitted
+    return was_emitted(store, key)
+
+
 async def _dispatch(event: dict[str, Any]) -> None:
     """Store one event and deliver it to matching subscriptions."""
     store.append(event)
@@ -143,7 +148,8 @@ async def _reconcile_ci(event: dict[str, Any]) -> None:
                 resp.raise_for_status()
                 body = resp.json()
                 check_runs.extend(body.get("check_runs", []))
-                if len(check_runs) >= body.get("total_count", 0):
+                if not body.get("check_runs") or \
+                        len(check_runs) >= body.get("total_count", 0):
                     break
                 page += 1
             if not check_runs:
@@ -197,10 +203,11 @@ async def _reconcile_ci(event: dict[str, Any]) -> None:
                     "ci": {"head_sha": sha, "conclusion": verdict},
                     "payload": {"raw": event.get("payload", {}).get("raw", {})},
                 }
-                # Deterministic id makes dispatch idempotent, so marking
-                # first cannot lose the event to a crash (at-least-once).
-                if mark_emitted(store, f"ci:{repo}:{number}:{sha}:{verdict}"):
+                # Dispatch first, then mark: deterministic id makes a
+                # crash between them a harmless redispatch, never a loss.
+                if not _already_emitted(f"ci:{repo}:{number}:{sha}:{verdict}"):
                     await _dispatch(synthetic)
+                    mark_emitted(store, f"ci:{repo}:{number}:{sha}:{verdict}")
     except httpx.HTTPError:
         return
 
@@ -240,8 +247,9 @@ async def _verify_review_request(event: dict[str, Any]) -> None:
         "title": pr.get("title"),
         "url": pr.get("html_url"),
     }
-    if mark_emitted(store, f"review-requested:{repo}:{number}:{head}"):
+    if not _already_emitted(f"review-requested:{repo}:{number}:{head}"):
         await _dispatch(event)
+        mark_emitted(store, f"review-requested:{repo}:{number}:{head}")
 
 
 @app.get("/healthz")
