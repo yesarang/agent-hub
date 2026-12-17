@@ -144,6 +144,49 @@ subscriptions:
 - `delivery.batch`: deliver once, after `max_wait` or after
   `quiet_period` since the last event, whichever comes first.
 
+### 6.1 Exact evaluation rules for synthetic events
+
+`pr.ci_green`, `pr.ci_red`, and `pr.review_requested` are synthetic:
+the hub derives them, GitHub never sends them. A compound review gate
+(`pr.ci_green` AND `pr.review_requested` on the same head SHA) is only
+reliable if both are unambiguous, so they are defined exactly.
+
+**`pr.ci_green` / `pr.ci_red`**
+
+- A single `check_run` or `workflow_run` completion webhook does not
+  mean all required checks for that head SHA have finished. On any CI
+  completion for a PR head SHA, the hub reconciles against the full set
+  of check runs for that SHA (GitHub API) before emitting anything.
+- `pr.ci_green` is emitted once per head SHA, when every required check
+  has completed with `success`, `skipped`, or `neutral`. Optional jobs
+  that are `skipped` do not block green.
+- `pr.ci_red` is emitted once per head SHA as soon as any required check
+  completes with `failure`, `timed_out`, or `action_required`. It does
+  not wait for the remaining checks.
+- A `cancelled` run that was superseded by a newer run of the same check
+  on the same SHA is ignored; only the latest run per check name counts.
+  A `cancelled` required check with no successor counts as red.
+- Green/red state is keyed by head SHA. `pr.synchronized` (new head)
+  discards pending condition state for the previous SHA: a green or a
+  review request for an old head never satisfies a gate for the new head.
+- If reconciliation cannot fetch the full check set, emit nothing and
+  retry on the next CI event for that SHA; never guess green.
+
+**`pr.review_requested`**
+
+- Emitted only from a PR comment whose body contains the exact line
+  `Review requested on <head SHA>`, where `<head SHA>` is the full
+  40-character SHA or an unambiguous short prefix (at least 7 chars) of
+  the PR's current head SHA at comment time.
+- The named SHA must equal the current head. A request naming an older
+  head is recorded as a plain `pr.comment` and does not satisfy any gate.
+- Conditional or pre-CI notes ("CI is running; please review once
+  green", "review requested" without a SHA) never emit
+  `pr.review_requested`. The standard line is the only trigger, so the
+  builder posts it only after CI is green.
+- One `pr.review_requested` per (PR, head SHA); repeats are plain
+  comments.
+
 ## 7. Delivery guarantees
 
 - At-least-once delivery; the daemon deduplicates by event id.
