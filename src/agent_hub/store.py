@@ -79,15 +79,21 @@ def matches(subscription: dict[str, Any], event: dict[str, Any]) -> bool:
     if event["type"] not in subscription.get("events", []):
         return False
     for key, expected in subscription.get("filter", {}).items():
+        if key.endswith("labels_contains"):
+            container: Any = event
+            for part in (key[: -len("labels_contains")] + "labels").split("."):
+                if not isinstance(container, dict):
+                    return False
+                container = container.get(part)
+            if expected not in (container or []):
+                return False
+            continue
         actual: Any = event
         for part in key.split("."):
             if not isinstance(actual, dict):
                 return False
             actual = actual.get(part)
-        if key.endswith("labels_contains"):
-            if expected not in (actual or []):
-                return False
-        elif actual != expected:
+        if actual != expected:
             return False
     return True
 
@@ -120,6 +126,14 @@ def was_emitted(store: Store, key: str) -> bool:
     return row is not None
 
 
+def _get_event(self: Store, event_id: str) -> dict[str, Any] | None:
+    with self._lock:
+        row = self._conn.execute(
+            "SELECT body FROM events WHERE id = ?", (event_id,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+Store.get_event = _get_event  # type: ignore[attr-defined]
 def seen_github_delivery(store: Store, delivery_id: str) -> bool:
     """True if this GitHub delivery id was already processed."""
     with store._lock:
