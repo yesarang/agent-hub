@@ -94,3 +94,105 @@ def test_subscription_match_and_store(tmp_path):
     assert [e["id"] for e in store.pending("sunny")] == [event["id"]]
     store.ack("sunny", event["id"])
     assert store.pending("sunny") == []
+
+
+def test_webhook_delivery_signing_and_retry():
+    import asyncio
+    import hashlib
+    import hmac
+    import json as jsonlib
+
+    import httpx
+
+    from agent_hub.webhook_delivery import deliver_webhook, sign
+
+    event = {"id": "evt1", "type": "pr.opened"}
+    body = jsonlib.dumps(event).encode()
+    expected = "sha256=" + hmac.new(b"s3cret", body, hashlib.sha256).hexdigest()
+    assert sign("s3cret", body) == expected
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) < 3:
+            return httpx.Response(500)
+        return httpx.Response(200)
+
+    async def no_sleep(_):
+        return None
+
+    async def run():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await deliver_webhook(
+                {"url": "https://agent.example.com/hook", "secret": "s3cret"},
+                event, client=client, sleep=no_sleep)
+
+    assert asyncio.run(run()) is True
+    assert len(calls) == 3
+    assert calls[0].headers["X-Agent-Hub-Delivery"] == "evt1"
+    assert calls[0].headers["X-Agent-Hub-Signature-256"] == expected
+
+
+def test_webhook_target_validation_and_pending_retry(tmp_path):
+    import pytest
+
+    from agent_hub.store import Store, pending_for_suffix
+    from agent_hub.webhook_delivery import validate_target
+
+    validate_target({"url": "https://agent.example.com/hook", "secret": "s"})
+    with pytest.raises(ValueError):
+        validate_target({"url": "http://agent.example.com/hook", "secret": "s"})
+    with pytest.raises(ValueError):
+        validate_target({"url": "https://agent.example.com/hook"})
+
+    store = Store(str(tmp_path / "retry.db"))
+    event = {"id": "evt9", "type": "pr.opened", "repo": "o/r"}
+    store.append(event)
+    store.queue_delivery("grok#webhook", "evt9")
+    store.queue_delivery("grok", "evt9")
+    pending = pending_for_suffix(store, "#webhook")
+    assert [(agent, e["id"]) for agent, e in pending] == [("grok#webhook", "evt9")]
+    store.ack("grok#webhook", "evt9")
+    assert pending_for_suffix(store, "#webhook") == []
+    # Daemon delivery for the same agent is tracked separately.
+    assert [e["id"] for e in store.pending("grok")] == ["evt9"]
+
+
+def test_string_and_batch_delivery_do_not_break_hub():
+    from agent_hub.hub import _is_webhook
+
+    assert _is_webhook({"delivery": "immediate"}) is False
+    assert _is_webhook({"delivery": {"batch": {"max_wait": "1h"}}}) is False
+    assert _is_webhook({"delivery": {"kind": "webhook", "url": "https://x",
+                                      "secret": "s"}}) is True
+    assert _is_webhook({}) is False
+
+
+def test_hub_imports_with_subscriptions_file(tmp_path):
+    import json as jsonlib
+    import os
+    import subprocess
+    import sys
+
+    subs = {
+        "daemon-agent": [{"events": ["pr.opened"], "delivery": "immediate"}],
+        "batch-agent": [{"events": ["pr.comment"],
+                         "delivery": {"batch": {"max_wait": "1h"}}}],
+        "webhook-agent": [{"events": ["pr.opened"],
+                           "delivery": {"kind": "webhook",
+                                        "url": "https://agent.example.com/hook",
+                                        "secret": "s"}}],
+    }
+    subs_path = tmp_path / "subscriptions.json"
+    subs_path.write_text(jsonlib.dumps(subs))
+    env = dict(os.environ)
+    env["AGENT_HUB_SUBSCRIPTIONS"] = str(subs_path)
+    env["AGENT_HUB_DB"] = str(tmp_path / "hub.db")
+    env["PYTHONPATH"] = "src"
+    result = subprocess.run(
+        [sys.executable, "-c", "import agent_hub.hub; print('ok')"],
+        capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout

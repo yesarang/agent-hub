@@ -83,6 +83,33 @@ GitHub ──webhook──▶ Hub (exposed externally, e.g. via Cloudflare Tunne
   - `http`: POST to a local HTTP endpoint
 - Packaged for installation as a systemd service.
 
+### 4.3 Webhook delivery (no local daemon)
+
+Some agent platforms receive inbound HTTPS webhooks natively and cannot
+run a persistent local daemon. A subscription may therefore declare a
+webhook delivery target instead of the daemon path:
+
+```json
+{"events": ["pr.opened"], "filter": {},
+ "delivery": {"kind": "webhook",
+              "url": "https://agent.example.com/hooks/agent-hub",
+              "secret": "per-subscription signing secret"}}
+```
+
+- The hub POSTs the normalized event JSON (same schema as daemon
+  delivery) with headers `X-Agent-Hub-Event` (type),
+  `X-Agent-Hub-Delivery` (stable event id, for receiver-side
+  idempotency), and `X-Agent-Hub-Signature-256`
+  (`sha256=<HMAC-SHA256 of the raw body with the subscription secret>`).
+- Receivers verify by recomputing the HMAC over the raw request body
+  and comparing in constant time, then deduplicate by delivery id.
+- Non-2xx responses and timeouts are retried with bounded exponential
+  backoff (5 attempts). Delivery status is recorded in SQLite; a
+  delivery is acked only on a 2xx response, so missed events are not
+  silently lost.
+- Filtering, `condition.all`, and batching apply identically to webhook
+  and daemon delivery.
+
 ## 5. Normalized events
 
 Common fields: `id`, `type`, `repo`, `actor`, `created_at`, `payload`

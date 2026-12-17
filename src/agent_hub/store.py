@@ -83,3 +83,15 @@ def matches(subscription: dict[str, Any], event: dict[str, Any]) -> bool:
         elif actual != expected:
             return False
     return True
+
+
+def pending_for_suffix(store: Store, suffix: str) -> list[tuple[str, dict[str, Any]]]:
+    """Unacked deliveries whose agent key ends with suffix (e.g. '#webhook')."""
+    with store._lock:
+        rows = store._conn.execute(
+            """SELECT d.agent, e.body FROM deliveries d
+               JOIN events e ON e.id = d.event_id
+               WHERE d.agent LIKE ? AND d.acked = 0 ORDER BY e.seq""",
+            (f"%{suffix}",),
+        ).fetchall()
+    return [(agent, json.loads(body)) for agent, body in rows]
