@@ -56,6 +56,17 @@ if _subs_path and os.path.exists(_subs_path):
         for _sub in _subs:
             if _is_webhook(_sub):
                 validate_target(_sub["delivery"])  # https + secret required
+            if (_sub.get("condition", {}).get("all")
+                    or isinstance(_sub.get("delivery"), dict)
+                    and isinstance(_sub["delivery"].get("batch"), dict)):
+                if not _sub.get("name"):
+                    raise ValueError(
+                        "condition/batch subscriptions require a name")
+            if _sub.get("condition", {}).get("all") and \
+                    isinstance(_sub.get("delivery"), dict) and \
+                    isinstance(_sub["delivery"].get("batch"), dict):
+                raise ValueError(
+                    "condition.all with delivery.batch is not supported")
 
 _connections: dict[str, WebSocket] = {}
 
@@ -156,40 +167,51 @@ async def _batch_worker() -> None:
     import time as _time
     while True:
         await asyncio.sleep(10)
-        now = _time.time()
-        for group in batch_due(store):
-            subs = [s for s in SUBSCRIPTIONS.get(group["agent"], [])
-                    if s.get("name", "") == group["subscription"]]
-            if not subs:
-                batch_clear(store, group["agent"], group["subscription"],
-                            group["entity"])
-                continue
-            policy = _batch_policy(subs[0]) or {}
-            max_wait = parse_duration(policy.get("max_wait"))
-            quiet = parse_duration(policy.get("quiet_period"))
-            due = (max_wait is not None and now - group["first"] >= max_wait) or \
-                  (quiet is not None and now - group["last"] >= quiet)
-            if not due:
-                continue
-            events = [e for e in (store.get_event(i) for i in group["event_ids"])
-                      if e]
+        try:
+            await _flush_batches(_time.time())
+        except Exception:
+            continue
+
+
+async def _flush_batches(now: float) -> None:
+    for group in batch_due(store):
+        subs = [s for s in SUBSCRIPTIONS.get(group["agent"], [])
+                if s.get("name", "") == group["subscription"]]
+        if not subs:
             batch_clear(store, group["agent"], group["subscription"],
                         group["entity"])
-            if not events:
-                continue
-            batched = {
-                "id": uuid.uuid4().hex,
-                "type": "batch",
-                "repo": events[-1].get("repo"),
-                "actor": events[-1].get("actor"),
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "pr": events[-1].get("pr"),
-                "issue": events[-1].get("issue"),
-                "events": events,
-                "payload": {"raw": {}},
-            }
-            store.append(batched)
-            await _deliver(group["agent"], subs, batched)
+            continue
+        policy = _batch_policy(subs[0]) or {}
+        max_wait = parse_duration(policy.get("max_wait"))
+        quiet = parse_duration(policy.get("quiet_period"))
+        due = (max_wait is not None and now - group["first"] >= max_wait) or \
+              (quiet is not None and now - group["last"] >= quiet)
+        if not due:
+            continue
+        events = [e for e in (store.get_event(i) for i in group["event_ids"])
+                  if e]
+        if not events:
+            batch_clear(store, group["agent"], group["subscription"],
+                        group["entity"])
+            continue
+        batched = {
+            "id": uuid.uuid5(uuid.NAMESPACE_URL,
+                             "agent-hub:batch:" + ":".join(
+                                 [group["agent"], group["subscription"],
+                                  group["entity"]] + group["event_ids"])).hex,
+            "type": "batch",
+            "repo": events[-1].get("repo"),
+            "actor": events[-1].get("actor"),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "pr": events[-1].get("pr"),
+            "issue": events[-1].get("issue"),
+            "events": events,
+            "payload": {"raw": {}},
+        }
+        store.append(batched)
+        await _deliver(group["agent"], subs, batched)
+        batch_clear(store, group["agent"], group["subscription"],
+                    group["entity"])
 
 
 async def _reconcile_ci(event: dict[str, Any]) -> None:

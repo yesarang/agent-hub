@@ -75,6 +75,13 @@ def condition_record(store: Store, agent: str, sub: dict[str, Any],
             seen = []
             stored_head = head
         already_open = all(w in seen for w in wanted) and bool(wanted)
+        # Latest CI verdict wins (design 6.1): red closes a green gate.
+        if event["type"] == "pr.ci_red" and "pr.ci_green" in seen:
+            seen.remove("pr.ci_green")
+            already_open = False
+        if event["type"] == "pr.ci_green" and "pr.ci_red" in seen:
+            seen.remove("pr.ci_red")
+            already_open = False
         if event["type"] in wanted and event["type"] not in seen:
             seen.append(event["type"])
         store._conn.execute(

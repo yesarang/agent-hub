@@ -178,7 +178,7 @@ def test_hub_imports_with_subscriptions_file(tmp_path):
 
     subs = {
         "daemon-agent": [{"events": ["pr.opened"], "delivery": "immediate"}],
-        "batch-agent": [{"events": ["pr.comment"],
+        "batch-agent": [{"name": "batch", "events": ["pr.comment"],
                          "delivery": {"batch": {"max_wait": "1h"}}}],
         "webhook-agent": [{"events": ["pr.opened"],
                            "delivery": {"kind": "webhook",
@@ -323,6 +323,13 @@ def test_condition_all_gate_and_reset(tmp_path):
                             ev("pr.review_requested")) is True
     # Does not re-fire for the same head.
     assert condition_record(store, "sunny", sub, ev("pr.ci_green")) is False
+    # Red after green closes the gate (latest verdict wins).
+    store2 = Store(str(tmp_path / "cond2.db"))
+    assert condition_record(store2, "sunny", sub, ev("pr.ci_green")) is False
+    assert condition_record(store2, "sunny", sub, ev("pr.ci_red")) is False
+    assert condition_record(store2, "sunny", sub,
+                            ev("pr.review_requested")) is False
+    assert condition_record(store2, "sunny", sub, ev("pr.ci_green")) is True
     # New head resets.
     assert condition_record(store, "sunny", sub,
                             ev("pr.synchronized", "b" * 40)) is False
