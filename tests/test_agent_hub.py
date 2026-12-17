@@ -304,3 +304,12 @@ def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
     # Second reconcile for the same SHA does not re-emit.
     asyncio.run(hub._reconcile_ci(event))
     assert len(dispatched) == 1
+
+
+def test_github_delivery_dedup(tmp_path):
+    from agent_hub.store import Store, seen_github_delivery
+
+    store = Store(str(tmp_path / "dedup.db"))
+    assert seen_github_delivery(store, "delivery-1") is False
+    assert seen_github_delivery(store, "delivery-1") is True
+    assert seen_github_delivery(store, "delivery-2") is False

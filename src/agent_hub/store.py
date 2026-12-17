@@ -22,6 +22,10 @@ class Store:
                     repo TEXT,
                     body TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS github_deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    received_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
                 CREATE TABLE IF NOT EXISTS emitted (
                     key TEXT PRIMARY KEY
                 );
@@ -114,3 +118,17 @@ def was_emitted(store: Store, key: str) -> bool:
         row = store._conn.execute(
             "SELECT 1 FROM emitted WHERE key = ?", (key,)).fetchone()
     return row is not None
+
+
+def seen_github_delivery(store: Store, delivery_id: str) -> bool:
+    """True if this GitHub delivery id was already processed.
+
+    Records the id on first sight, so a redelivery is acknowledged
+    without re-emitting events (design section 8).
+    """
+    with store._lock:
+        cur = store._conn.execute(
+            "INSERT OR IGNORE INTO github_deliveries (delivery_id) VALUES (?)",
+            (delivery_id,))
+        store._conn.commit()
+        return cur.rowcount == 0
