@@ -307,9 +307,11 @@ def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
 
 
 def test_github_delivery_dedup(tmp_path):
-    from agent_hub.store import Store, seen_github_delivery
+    from agent_hub.store import (Store, record_github_delivery,
+                                 seen_github_delivery)
 
     store = Store(str(tmp_path / "dedup.db"))
     assert seen_github_delivery(store, "delivery-1") is False
+    record_github_delivery(store, "delivery-1")
     assert seen_github_delivery(store, "delivery-1") is True
     assert seen_github_delivery(store, "delivery-2") is False

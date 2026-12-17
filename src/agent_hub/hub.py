@@ -29,7 +29,7 @@ from .ci import evaluate_ci
 from .normalize import normalize
 from .webhook_delivery import deliver_webhook, validate_target
 from .store import (Store, mark_emitted, matches, pending_for_suffix,
-                    seen_github_delivery)
+                    record_github_delivery, seen_github_delivery)
 
 app = FastAPI(title="agent-hub")
 store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
@@ -284,6 +284,8 @@ async def github_webhook(
         await _dispatch(event)
         if event["type"] == "ci.completed":
             _spawn(_reconcile_ci(event))
+    if x_github_delivery:
+        record_github_delivery(store, x_github_delivery)
     return {"events": [e["type"] for e in events]}
 
 

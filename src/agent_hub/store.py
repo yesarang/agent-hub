@@ -121,14 +121,23 @@ def was_emitted(store: Store, key: str) -> bool:
 
 
 def seen_github_delivery(store: Store, delivery_id: str) -> bool:
-    """True if this GitHub delivery id was already processed.
+    """True if this GitHub delivery id was already processed."""
+    with store._lock:
+        row = store._conn.execute(
+            "SELECT 1 FROM github_deliveries WHERE delivery_id = ?",
+            (delivery_id,)).fetchone()
+    return row is not None
 
-    Records the id on first sight, so a redelivery is acknowledged
-    without re-emitting events (design section 8).
+
+def record_github_delivery(store: Store, delivery_id: str) -> None:
+    """Record a delivery id after successful dispatch.
+
+    Recording only after dispatch means a crash-then-redeliver still
+    processes the events; a rare concurrent double-process is tolerated
+    downstream (at-least-once, design section 7).
     """
     with store._lock:
-        cur = store._conn.execute(
+        store._conn.execute(
             "INSERT OR IGNORE INTO github_deliveries (delivery_id) VALUES (?)",
             (delivery_id,))
         store._conn.commit()
-        return cur.rowcount == 0
