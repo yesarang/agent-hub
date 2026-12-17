@@ -7,7 +7,7 @@ version = "0.1.0"
 description = "GitHub event pub/sub that wakes coding agents"
 license = {text = "MIT"}
 requires-python = ">=3.11"
-dependencies = ["fastapi", "uvicorn", "websockets", "httpx"]
+dependencies = ["fastapi", "uvicorn", "websockets", "httpx", "pyjwt[crypto]"]
 
 [project.scripts]
 agent-hub-daemon = "agent_hub.daemon:main"

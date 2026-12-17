@@ -6,8 +6,10 @@ Env:
   AGENT_HUB_WEBHOOK_SECRET  GitHub webhook HMAC secret (optional in dev)
   AGENT_HUB_TOKENS          JSON map of agent name -> bearer token
   AGENT_HUB_SUBSCRIPTIONS   Path to subscriptions JSON file
-  AGENT_HUB_GITHUB_TOKEN    GitHub API token for CI reconciliation
-                            (read-only checks + branch protection)
+  AGENT_HUB_GITHUB_TOKEN    Static GitHub API token (fallback)
+  AGENT_HUB_GITHUB_APP_ID / AGENT_HUB_GITHUB_APP_KEY
+                            GitHub App credentials; the hub mints its own
+                            installation tokens for CI reconciliation
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocke
 import httpx
 
 from .ci import evaluate_ci
+from .github_app import github_token
 from .conditions import (batch_add, batch_clear, batch_due, condition_record,
                          parse_duration)
 from .normalize import normalize
@@ -230,8 +233,8 @@ async def _reconcile_ci(event: dict[str, Any]) -> None:
     Reconciles against the full check-run set for the SHA. If the set
     cannot be fetched, emits nothing; the next CI event retries.
     """
-    token = os.environ.get("AGENT_HUB_GITHUB_TOKEN")
     repo = event.get("repo")
+    token = await github_token(repo)
     sha = event.get("ci", {}).get("head_sha")
     if not token or not repo or not sha:
         return
@@ -319,8 +322,8 @@ async def _verify_review_request(event: dict[str, Any]) -> None:
     Design 6.1: a request naming an older head is a plain comment, and
     only one review_requested fires per (PR, head SHA).
     """
-    token = os.environ.get("AGENT_HUB_GITHUB_TOKEN")
     repo = event.get("repo")
+    token = await github_token(repo)
     number = event.get("pr", {}).get("number")
     named = event.get("pr", {}).get("head_sha", "")
     if not token or not repo or not number or not named:
