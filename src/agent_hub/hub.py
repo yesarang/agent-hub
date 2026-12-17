@@ -96,8 +96,12 @@ def _effective_subs(agent: str) -> list[dict[str, Any]]:
     target = _dynamic_webhooks.get(agent)
     if not target:
         return subs
-    return [{**sub, "delivery": target} for sub in subs] or [
-        {"events": [], "delivery": target}]
+    if subs:
+        return [{**sub, "delivery": target} for sub in subs]
+    return [{"events": ["pr.opened", "pr.comment", "pr.review",
+                        "pr.merged", "pr.closed", "issue.opened",
+                        "issue.comment", "issue.closed"],
+             "delivery": target}]
 
 
 _connections: dict[str, WebSocket] = {}
@@ -424,8 +428,17 @@ async def put_my_webhook(request: Request,
         target["auth"] = body["auth"]
     try:
         validate_target(target)
+        import ipaddress as _ip
+        import socket as _socket
+        from urllib.parse import urlsplit as _split
+        host = _split(target["url"]).hostname or ""
+        for info in _socket.getaddrinfo(host, 443, proto=_socket.IPPROTO_TCP):
+            if not _ip.ip_address(info[4][0]).is_global:
+                raise ValueError("webhook host resolves to non-public address")
     except ValueError as exc:
         raise HTTPException(422, str(exc))
+    except OSError:
+        raise HTTPException(422, "webhook host does not resolve")
     _dynamic_webhooks[agent] = target
     with store._lock:
         store._conn.execute(

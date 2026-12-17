@@ -521,6 +521,9 @@ def test_self_register_webhook_endpoints(monkeypatch, tmp_path):
     import importlib
     import agent_hub.hub as hub
     importlib.reload(hub)
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
     from fastapi.testclient import TestClient
     c = TestClient(hub.app)
     h = {"Authorization": "Bearer tok1"}
