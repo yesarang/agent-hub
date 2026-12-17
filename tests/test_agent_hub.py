@@ -441,3 +441,18 @@ def test_pr_comment_carries_pr_fields():
     assert event["type"] == "pr.comment"
     assert event["pr"]["author"] == "builder"
     assert event["pr"]["labels"] == ["review:sunny"]
+
+
+def test_github_token_fallbacks(monkeypatch):
+    import asyncio
+
+    from agent_hub.github_app import github_token
+
+    monkeypatch.delenv("AGENT_HUB_GITHUB_APP_ID", raising=False)
+    monkeypatch.setenv("AGENT_HUB_GITHUB_TOKEN", "static-token")
+    assert asyncio.run(github_token("o/r")) == "static-token"
+
+    # Broken key path falls back instead of crashing.
+    monkeypatch.setenv("AGENT_HUB_GITHUB_APP_ID", "123")
+    monkeypatch.setenv("AGENT_HUB_GITHUB_APP_KEY", "/nonexistent/key.pem")
+    assert asyncio.run(github_token("o/r")) == "static-token"

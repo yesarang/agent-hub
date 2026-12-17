@@ -31,11 +31,14 @@ def _app_jwt() -> str | None:
     if not app_id or not key_path:
         return None
     now = int(time.time())
-    with open(key_path) as f:
-        key = f.read()
-    return jwt.encode(
-        {"iat": now - 60, "exp": now + 540, "iss": app_id},
-        key, algorithm="RS256")
+    try:
+        with open(key_path) as f:
+            key = f.read()
+        return jwt.encode(
+            {"iat": now - 60, "exp": now + 540, "iss": app_id},
+            key, algorithm="RS256")
+    except Exception:
+        return None  # fall back to the static token
 
 
 async def github_token(repo: str | None = None) -> str | None:
@@ -72,6 +75,14 @@ async def github_token(repo: str | None = None) -> str | None:
     except (httpx.HTTPError, KeyError, ValueError):
         return static
     token = body["token"]
-    # Installation tokens live one hour.
-    _cache[cache_key] = (token, time.time() + 3300)
+    expires = body.get("expires_at")
+    expiry = time.time() + 3300
+    if expires:
+        try:
+            from datetime import datetime
+            expiry = datetime.fromisoformat(
+                expires.replace("Z", "+00:00")).timestamp() - 60
+        except ValueError:
+            pass
+    _cache[cache_key] = (token, expiry)
     return token
