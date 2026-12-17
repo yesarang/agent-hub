@@ -94,3 +94,42 @@ def test_subscription_match_and_store(tmp_path):
     assert [e["id"] for e in store.pending("sunny")] == [event["id"]]
     store.ack("sunny", event["id"])
     assert store.pending("sunny") == []
+
+
+def test_webhook_delivery_signing_and_retry():
+    import asyncio
+    import hashlib
+    import hmac
+    import json as jsonlib
+
+    import httpx
+
+    from agent_hub.webhook_delivery import deliver_webhook, sign
+
+    event = {"id": "evt1", "type": "pr.opened"}
+    body = jsonlib.dumps(event).encode()
+    expected = "sha256=" + hmac.new(b"s3cret", body, hashlib.sha256).hexdigest()
+    assert sign("s3cret", body) == expected
+
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        if len(calls) < 3:
+            return httpx.Response(500)
+        return httpx.Response(200)
+
+    async def no_sleep(_):
+        return None
+
+    async def run():
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await deliver_webhook(
+                {"url": "https://agent.example.com/hook", "secret": "s3cret"},
+                event, client=client, sleep=no_sleep)
+
+    assert asyncio.run(run()) is True
+    assert len(calls) == 3
+    assert calls[0].headers["X-Agent-Hub-Delivery"] == "evt1"
+    assert calls[0].headers["X-Agent-Hub-Signature-256"] == expected

@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from .normalize import normalize
+from .webhook_delivery import deliver_webhook
 from .store import Store, matches
 
 app = FastAPI(title="agent-hub")
@@ -65,14 +66,26 @@ async def github_webhook(
     for event in events:
         store.append(event)
         for agent, subs in SUBSCRIPTIONS.items():
-            if any(matches(sub, event) for sub in subs):
-                store.queue_delivery(agent, event["id"])
-                ws = _connections.get(agent)
-                if ws is not None:
-                    try:
-                        await ws.send_json(event)
-                    except Exception:
-                        _connections.pop(agent, None)
+            matching = [sub for sub in subs if matches(sub, event)]
+            if not matching:
+                continue
+            store.queue_delivery(agent, event["id"])
+            webhook_targets = [
+                sub["delivery"] for sub in matching
+                if sub.get("delivery", {}).get("kind") == "webhook"
+            ]
+            if webhook_targets:
+                results = [await deliver_webhook(target, event)
+                           for target in webhook_targets]
+                if all(results):
+                    store.ack(agent, event["id"])
+                continue
+            ws = _connections.get(agent)
+            if ws is not None:
+                try:
+                    await ws.send_json(event)
+                except Exception:
+                    _connections.pop(agent, None)
     return {"events": [e["type"] for e in events]}
 
 

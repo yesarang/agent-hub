@@ -1,0 +1,73 @@
+"""Outbound HTTPS webhook delivery for agents without a local daemon.
+
+A subscription may declare a webhook delivery target:
+
+    {"events": ["pr.opened"], "filter": {},
+     "delivery": {"kind": "webhook",
+                  "url": "https://agent.example.com/hooks/agent-hub",
+                  "secret": "per-subscription signing secret"}}
+
+The hub POSTs the normalized event JSON with headers:
+  X-Agent-Hub-Event:     event type
+  X-Agent-Hub-Delivery:  stable event id (receiver-side idempotency)
+  X-Agent-Hub-Signature-256: sha256=<HMAC of the raw body with the secret>
+
+Non-2xx responses and timeouts are retried with bounded exponential
+backoff. Delivery status is recorded in the deliveries table: the row is
+acked only on a 2xx response, so missed events are never silently lost.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+from typing import Any
+
+import httpx
+
+MAX_ATTEMPTS = 5
+BASE_DELAY_SECS = 1.0
+
+
+def sign(secret: str, body: bytes) -> str:
+    digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+async def deliver_webhook(
+    target: dict[str, Any],
+    event: dict[str, Any],
+    *,
+    client: httpx.AsyncClient | None = None,
+    sleep: Any = asyncio.sleep,
+) -> bool:
+    """POST one event to a webhook target. Returns True on a 2xx response."""
+    body = json.dumps(event).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "X-Agent-Hub-Event": event["type"],
+        "X-Agent-Hub-Delivery": event["id"],
+    }
+    secret = target.get("secret")
+    if secret:
+        headers["X-Agent-Hub-Signature-256"] = sign(secret, body)
+
+    own_client = client is None
+    client = client or httpx.AsyncClient(timeout=10)
+    try:
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                response = await client.post(target["url"], content=body,
+                                             headers=headers)
+                if 200 <= response.status_code < 300:
+                    return True
+            except httpx.HTTPError:
+                pass
+            if attempt + 1 < MAX_ATTEMPTS:
+                await sleep(BASE_DELAY_SECS * (2 ** attempt))
+        return False
+    finally:
+        if own_client:
+            await client.aclose()
