@@ -18,4 +18,6 @@ replacement (re-run the installer once on a new machine; it is idempotent).
 The hub keeps unacked events, so anything that arrives while the daemon is
 down is replayed on reconnect.
 
-    deploy/install-daemon.sh ~/.config/agent-hub/daemon.json
+    deploy/daemon/install-daemon.sh ~/.config/agent-hub/daemon.json
+
+Platform integrations live in `deploy/<platform>/` (for example `deploy/hatch/`); shared daemon files are in `deploy/daemon/`.

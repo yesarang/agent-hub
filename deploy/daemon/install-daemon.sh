@@ -3,12 +3,12 @@
 # crashes and restarts, and starts again after the machine/VM is replaced
 # (re-run this script once on the new machine; it is idempotent).
 #
-# Usage: deploy/install-daemon.sh [daemon-config.json]
+# Usage: deploy/daemon/install-daemon.sh [daemon-config.json]
 #   daemon-config.json defaults to ~/.config/agent-hub/daemon.json
 # The daemon binary is taken from this repo's .venv if present, else PATH.
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 config="${1:-$HOME/.config/agent-hub/daemon.json}"
 
 if [ ! -f "$config" ]; then
@@ -31,7 +31,7 @@ mkdir -p "$unit_dir"
 sed \
   -e "s|^ExecStart=.*|ExecStart=$daemon_bin|" \
   -e "s|^Environment=AGENT_HUB_DAEMON_CONFIG=.*|Environment=AGENT_HUB_DAEMON_CONFIG=$config|" \
-  "$repo_root/deploy/agent-hub-daemon.service" > "$unit_dir/agent-hub-daemon.service"
+  "$repo_root/deploy/daemon/agent-hub-daemon.service" > "$unit_dir/agent-hub-daemon.service"
 
 systemctl --user daemon-reload
 systemctl --user enable --now agent-hub-daemon.service
