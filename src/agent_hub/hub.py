@@ -37,7 +37,8 @@ from .webhook_delivery import deliver_webhook, validate_target
 from .store import (Store, mark_emitted, matches, pending_for_suffix,
                     record_github_delivery, seen_github_delivery)
 
-app = FastAPI(title="agent-hub")
+app = FastAPI(title="agent-hub", docs_url=None, redoc_url=None,
+              openapi_url=None)
 store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
 TOKENS: dict[str, str] = json.loads(os.environ.get("AGENT_HUB_TOKENS", "{}"))
 _background_tasks: set[asyncio.Task] = set()
@@ -385,6 +386,9 @@ async def github_webhook(
 ) -> dict[str, Any]:
     body = await request.body()
     secret = os.environ.get("AGENT_HUB_WEBHOOK_SECRET")
+    if not secret and not os.environ.get("AGENT_HUB_ALLOW_UNSIGNED"):
+        raise HTTPException(status_code=503,
+                            detail="webhook secret not configured")
     if secret:
         digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
         if not x_hub_signature_256 or not hmac.compare_digest(
@@ -409,7 +413,9 @@ async def github_webhook(
 
 @app.websocket("/subscribe")
 async def subscribe(ws: WebSocket) -> None:
-    token = ws.query_params.get("token")
+    auth = ws.headers.get("authorization", "")
+    token = auth[7:] if auth.lower().startswith("bearer ") \
+        else ws.query_params.get("token")
     agent = _agent_for_token(token)
     if agent is None:
         await ws.close(code=4401)
