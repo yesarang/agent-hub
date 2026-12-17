@@ -168,3 +168,31 @@ def test_string_and_batch_delivery_do_not_break_hub():
     assert _is_webhook({"delivery": {"kind": "webhook", "url": "https://x",
                                       "secret": "s"}}) is True
     assert _is_webhook({}) is False
+
+
+def test_hub_imports_with_subscriptions_file(tmp_path):
+    import json as jsonlib
+    import os
+    import subprocess
+    import sys
+
+    subs = {
+        "daemon-agent": [{"events": ["pr.opened"], "delivery": "immediate"}],
+        "batch-agent": [{"events": ["pr.comment"],
+                         "delivery": {"batch": {"max_wait": "1h"}}}],
+        "webhook-agent": [{"events": ["pr.opened"],
+                           "delivery": {"kind": "webhook",
+                                        "url": "https://agent.example.com/hook",
+                                        "secret": "s"}}],
+    }
+    subs_path = tmp_path / "subscriptions.json"
+    subs_path.write_text(jsonlib.dumps(subs))
+    env = dict(os.environ)
+    env["AGENT_HUB_SUBSCRIPTIONS"] = str(subs_path)
+    env["AGENT_HUB_DB"] = str(tmp_path / "hub.db")
+    env["PYTHONPATH"] = "src"
+    result = subprocess.run(
+        [sys.executable, "-c", "import agent_hub.hub; print('ok')"],
+        capture_output=True, text=True, env=env)
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout

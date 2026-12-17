@@ -26,16 +26,6 @@ from .store import Store, matches, pending_for_suffix
 app = FastAPI(title="agent-hub")
 store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
 TOKENS: dict[str, str] = json.loads(os.environ.get("AGENT_HUB_TOKENS", "{}"))
-SUBSCRIPTIONS: dict[str, list[dict[str, Any]]] = {}
-_subs_path = os.environ.get("AGENT_HUB_SUBSCRIPTIONS")
-if _subs_path and os.path.exists(_subs_path):
-    SUBSCRIPTIONS = json.loads(open(_subs_path).read())
-    for _agent, _subs in SUBSCRIPTIONS.items():
-        for _sub in _subs:
-            if _is_webhook(_sub):
-                validate_target(_sub["delivery"])  # https + secret required
-
-_connections: dict[str, WebSocket] = {}
 _background_tasks: set[asyncio.Task] = set()
 
 
@@ -48,6 +38,17 @@ def _spawn(coro: Any) -> None:
     task = asyncio.create_task(coro)
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
+
+SUBSCRIPTIONS: dict[str, list[dict[str, Any]]] = {}
+_subs_path = os.environ.get("AGENT_HUB_SUBSCRIPTIONS")
+if _subs_path and os.path.exists(_subs_path):
+    SUBSCRIPTIONS = json.loads(open(_subs_path).read())
+    for _agent, _subs in SUBSCRIPTIONS.items():
+        for _sub in _subs:
+            if _is_webhook(_sub):
+                validate_target(_sub["delivery"])  # https + secret required
+
+_connections: dict[str, WebSocket] = {}
 
 
 def _agent_for_token(token: str | None) -> str | None:
