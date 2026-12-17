@@ -114,3 +114,13 @@ def was_emitted(store: Store, key: str) -> bool:
         row = store._conn.execute(
             "SELECT 1 FROM emitted WHERE key = ?", (key,)).fetchone()
     return row is not None
+
+
+def _get_event(self: Store, event_id: str) -> dict[str, Any] | None:
+    with self._lock:
+        row = self._conn.execute(
+            "SELECT body FROM events WHERE id = ?", (event_id,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+Store.get_event = _get_event  # type: ignore[attr-defined]

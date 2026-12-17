@@ -304,3 +304,46 @@ def test_reconcile_ci_emits_synthetic_with_pr_fields(tmp_path, monkeypatch):
     # Second reconcile for the same SHA does not re-emit.
     asyncio.run(hub._reconcile_ci(event))
     assert len(dispatched) == 1
+
+
+def test_condition_all_gate_and_reset(tmp_path):
+    from agent_hub.conditions import condition_record
+    from agent_hub.store import Store
+
+    store = Store(str(tmp_path / "cond.db"))
+    sub = {"name": "review-queue",
+           "condition": {"all": ["pr.ci_green", "pr.review_requested"]}}
+
+    def ev(type_, sha="a" * 40):
+        return {"type": type_, "repo": "o/r",
+                "pr": {"number": 7, "head_sha": sha}}
+
+    assert condition_record(store, "sunny", sub, ev("pr.ci_green")) is False
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.review_requested")) is True
+    # Does not re-fire for the same head.
+    assert condition_record(store, "sunny", sub, ev("pr.ci_green")) is False
+    # New head resets.
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.synchronized", "b" * 40)) is False
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.review_requested", "b" * 40)) is False
+    assert condition_record(store, "sunny", sub,
+                            ev("pr.ci_green", "b" * 40)) is True
+
+
+def test_batch_queue_and_duration(tmp_path):
+    from agent_hub.conditions import batch_add, batch_clear, batch_due, parse_duration
+    from agent_hub.store import Store
+
+    assert parse_duration("1h") == 3600
+    assert parse_duration("10m") == 600
+    store = Store(str(tmp_path / "batch.db"))
+    sub = {"name": "reviews"}
+    event = {"id": "e1", "type": "pr.comment", "repo": "o/r",
+             "pr": {"number": 7}}
+    batch_add(store, "sunny", sub, event)
+    groups = batch_due(store)
+    assert len(groups) == 1 and groups[0]["event_ids"] == ["e1"]
+    batch_clear(store, "sunny", "reviews", groups[0]["entity"])
+    assert batch_due(store) == []
