@@ -456,3 +456,19 @@ def test_github_token_fallbacks(monkeypatch):
     monkeypatch.setenv("AGENT_HUB_GITHUB_APP_ID", "123")
     monkeypatch.setenv("AGENT_HUB_GITHUB_APP_KEY", "/nonexistent/key.pem")
     assert asyncio.run(github_token("o/r")) == "static-token"
+
+
+def test_hub_http_hardening(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from agent_hub.hub import app
+
+    client = TestClient(app)
+    assert client.get("/docs").status_code == 404
+    assert client.get("/openapi.json").status_code == 404
+
+    monkeypatch.delenv("AGENT_HUB_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("AGENT_HUB_ALLOW_UNSIGNED", raising=False)
+    resp = client.post("/webhooks/github", json={},
+                       headers={"X-GitHub-Event": "ping"})
+    assert resp.status_code == 503
