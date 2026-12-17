@@ -25,6 +25,7 @@ import hmac
 import json
 import sys
 from urllib.parse import urlsplit
+import ipaddress
 from typing import Any
 
 import httpx
@@ -94,5 +95,15 @@ def validate_target(target: dict[str, Any]) -> None:
         raise ValueError(f"webhook target url must be https: {url!r}")
     if not target.get("secret"):
         raise ValueError("webhook target requires a signing secret")
+    host = urlsplit(url).hostname or ""
+    if host in ("localhost",) or host.endswith(".local"):
+        raise ValueError("webhook target host must not be local")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip and (ip.is_private or ip.is_loopback or ip.is_link_local
+               or ip.is_reserved):
+        raise ValueError("webhook target must not be a private address")
     if target.get("auth") not in (None, "bearer"):
         raise ValueError(f"unsupported webhook auth: {target.get('auth')!r}")

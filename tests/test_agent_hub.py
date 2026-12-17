@@ -499,3 +499,17 @@ def test_webhook_bearer_auth_header():
     assert seen[-1].headers["Authorization"] == "Bearer k3y"
     assert asyncio.run(run(base)) is True
     assert "Authorization" not in seen[-1].headers
+
+
+def test_validate_target_rejects_private_hosts():
+    from agent_hub.webhook_delivery import validate_target
+    for url in ("https://127.0.0.1/hook", "https://10.0.0.5/hook",
+                "https://192.168.1.1/hook", "https://localhost/hook",
+                "https://[::1]/hook"):
+        try:
+            validate_target({"url": url, "secret": "s"})
+            raise AssertionError(url)
+        except ValueError:
+            pass
+    validate_target({"url": "https://agent.example.com/hook",
+                     "secret": "s"})
