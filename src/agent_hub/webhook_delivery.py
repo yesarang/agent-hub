@@ -52,7 +52,11 @@ async def deliver_webhook(
     }
     secret = target.get("secret")
     if secret:
-        headers["X-Agent-Hub-Signature-256"] = sign(secret, body)
+        signature = sign(secret, body)
+        headers["X-Agent-Hub-Signature-256"] = signature
+        # GitHub-style alias so receivers that verify X-Hub-Signature-256
+        # natively (same sha256=<hex> format) work without custom code.
+        headers["X-Hub-Signature-256"] = signature
 
     own_client = client is None
     client = client or httpx.AsyncClient(timeout=10)

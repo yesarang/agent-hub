@@ -1,0 +1,3 @@
+[console_scripts]
+agent-hub-daemon = agent_hub.daemon:main
+agent-hub-token = agent_hub.token_cli:main
