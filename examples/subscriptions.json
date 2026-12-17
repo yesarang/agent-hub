@@ -1,0 +1,16 @@
+{
+  "builder-agent": [
+    {"name": "own-pr-ci", "events": ["pr.ci_red"],
+     "filter": {"pr.author": "builder-bot[bot]"}, "delivery": "immediate"},
+    {"name": "own-pr-reviews",
+     "events": ["pr.comment", "pr.review", "pr.review_comment"],
+     "filter": {"pr.author": "builder-bot[bot]"},
+     "delivery": {"batch": {"max_wait": "1h", "quiet_period": "10m"}}}
+  ],
+  "reviewer-agent": [
+    {"name": "review-queue", "events": ["pr.ci_green"],
+     "filter": {"pr.labels_contains": "review:reviewer"},
+     "condition": {"all": ["pr.ci_green", "pr.review_requested"]},
+     "delivery": "immediate"}
+  ]
+}
