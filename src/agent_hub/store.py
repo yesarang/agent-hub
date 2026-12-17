@@ -77,7 +77,7 @@ def matches(subscription: dict[str, Any], event: dict[str, Any]) -> bool:
     for key, expected in subscription.get("filter", {}).items():
         if key.endswith("labels_contains"):
             container: Any = event
-            for part in key[: -len("labels_contains")].rstrip(".").split("."):
+            for part in (key[: -len("labels_contains")] + "labels").split("."):
                 if not isinstance(container, dict):
                     return False
                 container = container.get(part)
@@ -89,7 +89,7 @@ def matches(subscription: dict[str, Any], event: dict[str, Any]) -> bool:
             if not isinstance(actual, dict):
                 return False
             actual = actual.get(part)
-        elif actual != expected:
+        if actual != expected:
             return False
     return True
 
