@@ -148,7 +148,10 @@ async def _dispatch(event: dict[str, Any]) -> None:
                 # Gate subscriptions see every event type in condition.all
                 # (filter still applies); delivery fires when it opens.
                 probe = dict(sub, events=sub["condition"]["all"])
-                if matches(probe, event) or event["type"] == "pr.synchronized":
+                # Verdict events always reach condition subscriptions so
+                # red can close a green gate (latest verdict wins).
+                if matches(probe, event) or event["type"] in (
+                        "pr.synchronized", "pr.ci_red", "pr.ci_green"):
                     if condition_record(store, agent, sub, event):
                         immediate.append(sub)
                 continue

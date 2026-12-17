@@ -354,3 +354,37 @@ def test_batch_queue_and_duration(tmp_path):
     assert len(groups) == 1 and groups[0]["event_ids"] == ["e1"]
     batch_clear(store, "sunny", "reviews", groups[0]["entity"])
     assert batch_due(store) == []
+
+
+def test_dispatch_routes_red_to_condition_subs(tmp_path, monkeypatch):
+    import asyncio
+
+    import agent_hub.hub as hub
+    from agent_hub.store import Store
+
+    hub.store = Store(str(tmp_path / "dispatch.db"))
+    hub.SUBSCRIPTIONS = {"sunny": [{
+        "name": "review-queue",
+        "events": ["pr.ci_green"],
+        "filter": {"pr.labels_contains": "review:sunny"},
+        "condition": {"all": ["pr.ci_green", "pr.review_requested"]},
+    }]}
+    delivered = []
+
+    async def fake_deliver(agent, subs, event):
+        delivered.append(event["type"])
+
+    monkeypatch.setattr(hub, "_deliver", fake_deliver)
+    sha = "a" * 40
+
+    def ev(type_, eid):
+        return {"id": eid, "type": type_, "repo": "o/r",
+                "pr": {"number": 7, "head_sha": sha,
+                       "labels": ["review:sunny"]}}
+
+    asyncio.run(hub._dispatch(ev("pr.ci_green", "1")))
+    asyncio.run(hub._dispatch(ev("pr.ci_red", "2")))
+    asyncio.run(hub._dispatch(ev("pr.review_requested", "3")))
+    assert delivered == []  # red closed the gate
+    asyncio.run(hub._dispatch(ev("pr.ci_green", "4")))
+    assert delivered == ["pr.ci_green"]
