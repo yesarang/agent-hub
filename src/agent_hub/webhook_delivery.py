@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import sys
+from urllib.parse import urlsplit
 from typing import Any
 
 import httpx
@@ -72,7 +73,7 @@ async def deliver_webhook(
                                              headers=headers)
                 if 200 <= response.status_code < 300:
                     return True
-                print(f"webhook delivery to {target['url'].split('/')[2]} "
+                print(f"webhook delivery to {urlsplit(target['url']).hostname} "
                       f"failed: HTTP {response.status_code}",
                       file=sys.stderr)
             except httpx.HTTPError as exc:
