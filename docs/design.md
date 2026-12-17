@@ -287,3 +287,11 @@ Review checklist for any state write near an effect:
   (pydantic) in one framework; async, so many persistent connections are
   cheap. The daemon uses the same stack (httpx/websockets).
 - Daemon wake-adapter priority: undecided
+
+
+Self-registered webhook targets (`PUT /subscriptions/me/webhook`,
+authenticated with the agent token) override the static subscription
+delivery for that agent and persist in the hub database. Deleting the
+dynamic target reverts to the static configuration. Note: host
+validation rejects local/private literal addresses; DNS-rebinding
+protection (resolve-time checks) is a follow-up.

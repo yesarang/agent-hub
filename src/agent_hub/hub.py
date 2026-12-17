@@ -411,7 +411,13 @@ def _auth_agent(authorization: str | None) -> str:
 async def put_my_webhook(request: Request,
                          authorization: str | None = Header(None)):
     agent = _auth_agent(authorization)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(422, "invalid JSON body")
+    if not isinstance(body, dict) or not isinstance(
+            body.get("secret", ""), str):
+        raise HTTPException(422, "url and secret must be strings")
     target = {"kind": "webhook", "url": body.get("url", ""),
               "secret": body.get("secret", "")}
     if body.get("auth"):
@@ -426,6 +432,9 @@ async def put_my_webhook(request: Request,
             "INSERT OR REPLACE INTO dynamic_webhooks VALUES (?, ?)",
             (agent, json.dumps(target)))
         store._conn.commit()
+    for key, event in pending_for_suffix(store, "#webhook"):
+        if key == f"{agent}#webhook":
+            _spawn(_deliver_webhooks(agent, [target], event))
     return {"agent": agent, "delivery": "webhook", "url": target["url"]}
 
 
@@ -446,7 +455,11 @@ async def get_my_subscription(authorization: str | None = Header(None)):
     target = _dynamic_webhooks.get(agent)
     if target:
         return {"agent": agent, "delivery": "webhook",
-                "url": target["url"]}
+                "url": target["url"], "source": "dynamic"}
+    for sub in SUBSCRIPTIONS.get(agent, []):
+        if _is_webhook(sub):
+            return {"agent": agent, "delivery": "webhook",
+                    "url": sub["delivery"]["url"], "source": "static"}
     return {"agent": agent, "delivery": "immediate"}
 
 
