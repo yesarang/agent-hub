@@ -448,6 +448,11 @@ async def put_my_webhook(request: Request,
     for key, event in pending_for_suffix(store, "#webhook"):
         if key == f"{agent}#webhook":
             _spawn(_deliver_webhooks(agent, [target], event))
+    for event in store.pending(agent):
+        async def _flush(ev=event):
+            if await deliver_webhook(target, ev):
+                store.ack(agent, ev["id"])
+        _spawn(_flush())
     return {"agent": agent, "delivery": "webhook", "url": target["url"]}
 
 
