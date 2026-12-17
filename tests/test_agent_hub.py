@@ -544,3 +544,31 @@ def test_self_register_webhook_endpoints(monkeypatch, tmp_path):
                  headers=h).status_code == 422
     assert c.delete("/subscriptions/me/webhook",
                     headers=h).json()["delivery"] == "immediate"
+
+
+def test_dynamic_webhook_persistence_and_override(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "hub2.db"))
+    monkeypatch.setenv("AGENT_HUB_TOKENS", '{"grok": "tok1"}')
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    from fastapi.testclient import TestClient
+    c = TestClient(hub.app)
+    h = {"Authorization": "Bearer tok1"}
+    c.put("/subscriptions/me/webhook",
+          json={"url": "https://example.com/a", "secret": "s1"}, headers=h)
+    # secret rotation
+    c.put("/subscriptions/me/webhook",
+          json={"url": "https://example.com/b", "secret": "s2"}, headers=h)
+    assert c.get("/subscriptions/me", headers=h).json()["url"] == \
+        "https://example.com/b"
+    # persistence across reload (restart)
+    importlib.reload(hub)
+    c2 = TestClient(hub.app)
+    assert c2.get("/subscriptions/me", headers=h).json()["url"] == \
+        "https://example.com/b"
+    # dynamic-only default events non-empty
+    assert hub._effective_subs("grok")[0]["events"]
