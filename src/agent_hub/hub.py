@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import uuid
 import hmac
 import json
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -118,7 +120,7 @@ async def _dispatch(event: dict[str, Any]) -> None:
 
 
 async def _reconcile_ci(event: dict[str, Any]) -> None:
-    """Emit pr.ci_green/pr.ci_red once per head SHA (design 6.1).
+    """Emit pr.ci_green/pr.ci_red once per (PR, head SHA) (design 6.1).
 
     Reconciles against the full check-run set for the SHA. If the set
     cannot be fetched, emits nothing; the next CI event retries.
@@ -126,24 +128,43 @@ async def _reconcile_ci(event: dict[str, Any]) -> None:
     token = os.environ.get("AGENT_HUB_GITHUB_TOKEN")
     repo = event.get("repo")
     sha = event.get("ci", {}).get("head_sha")
-    pr_numbers = event.get("ci", {}).get("pr_numbers") or []
-    if not token or not repo or not sha or not pr_numbers:
+    if not token or not repo or not sha:
         return
     headers = {"Authorization": f"Bearer {token}",
                "Accept": "application/vnd.github+json"}
     try:
         async with httpx.AsyncClient(timeout=15) as client:
-            runs_resp = await client.get(
-                f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs",
-                headers=headers, params={"per_page": 100})
-            runs_resp.raise_for_status()
-            check_runs = runs_resp.json().get("check_runs", [])
-            required: set[str] | None = None
-            pr_resp = await client.get(
-                f"https://api.github.com/repos/{repo}/pulls/{pr_numbers[0]}",
-                headers=headers)
-            if pr_resp.status_code == 200:
-                base = pr_resp.json().get("base", {}).get("ref")
+            check_runs: list[dict[str, Any]] = []
+            page = 1
+            while True:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/commits/{sha}/check-runs",
+                    headers=headers, params={"per_page": 100, "page": page})
+                resp.raise_for_status()
+                body = resp.json()
+                check_runs.extend(body.get("check_runs", []))
+                if len(check_runs) >= body.get("total_count", 0):
+                    break
+                page += 1
+            if not check_runs:
+                return  # CI-triggered: empty set is API lag, not "no checks"
+            pr_numbers = event.get("ci", {}).get("pr_numbers") or []
+            if not pr_numbers:
+                resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/commits/{sha}/pulls",
+                    headers=headers)
+                resp.raise_for_status()
+                pr_numbers = [pr["number"] for pr in resp.json()]
+            for number in pr_numbers:
+                pr_resp = await client.get(
+                    f"https://api.github.com/repos/{repo}/pulls/{number}",
+                    headers=headers)
+                pr_resp.raise_for_status()
+                pr = pr_resp.json()
+                if pr.get("head", {}).get("sha") != sha:
+                    continue  # stale SHA for this PR
+                required: set[str] | None = None
+                base = pr.get("base", {}).get("ref")
                 if base:
                     prot = await client.get(
                         f"https://api.github.com/repos/{repo}/branches/{base}"
@@ -151,26 +172,76 @@ async def _reconcile_ci(event: dict[str, Any]) -> None:
                         headers=headers)
                     if prot.status_code == 200:
                         required = set(prot.json().get("contexts", []))
+                    elif prot.status_code == 404:
+                        required = None  # no protection: every check required
+                    else:
+                        return  # cannot fetch: emit nothing (design 6.1)
+                verdict = evaluate_ci(check_runs, required)
+                if verdict is None:
+                    continue
+                synthetic = {
+                    "id": uuid.uuid5(uuid.NAMESPACE_URL,
+                                     f"agent-hub:ci:{repo}:{number}:{sha}:{verdict}").hex,
+                    "type": f"pr.ci_{verdict}",
+                    "repo": repo,
+                    "actor": event.get("actor"),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "pr": {
+                        "number": number,
+                        "author": pr.get("user", {}).get("login"),
+                        "head_sha": sha,
+                        "labels": [label.get("name") for label in pr.get("labels", [])],
+                        "title": pr.get("title"),
+                        "url": pr.get("html_url"),
+                    },
+                    "ci": {"head_sha": sha, "conclusion": verdict},
+                    "payload": {"raw": event.get("payload", {}).get("raw", {})},
+                }
+                # Deterministic id makes dispatch idempotent, so marking
+                # first cannot lose the event to a crash (at-least-once).
+                if mark_emitted(store, f"ci:{repo}:{number}:{sha}:{verdict}"):
+                    await _dispatch(synthetic)
     except httpx.HTTPError:
         return
-    verdict = evaluate_ci(check_runs, required)
-    if verdict is None:
+
+
+
+async def _verify_review_request(event: dict[str, Any]) -> None:
+    """Dispatch pr.review_requested only if it names the current head.
+
+    Design 6.1: a request naming an older head is a plain comment, and
+    only one review_requested fires per (PR, head SHA).
+    """
+    token = os.environ.get("AGENT_HUB_GITHUB_TOKEN")
+    repo = event.get("repo")
+    number = event.get("pr", {}).get("number")
+    named = event.get("pr", {}).get("head_sha", "")
+    if not token or not repo or not number or not named:
         return
-    if not mark_emitted(store, f"ci:{repo}:{sha}:{verdict}"):
+    headers = {"Authorization": f"Bearer {token}",
+               "Accept": "application/vnd.github+json"}
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                f"https://api.github.com/repos/{repo}/pulls/{number}",
+                headers=headers)
+            resp.raise_for_status()
+            pr = resp.json()
+    except httpx.HTTPError:
         return
-    import uuid
-    from datetime import datetime, timezone
-    synthetic = {
-        "id": uuid.uuid4().hex,
-        "type": f"pr.ci_{verdict}",
-        "repo": repo,
-        "actor": event.get("actor"),
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "pr": {"number": pr_numbers[0], "head_sha": sha},
-        "ci": {"head_sha": sha, "conclusion": verdict},
-        "payload": {"raw": event.get("payload", {}).get("raw", {})},
+    head = pr.get("head", {}).get("sha", "")
+    if not head.startswith(named):
+        return
+    event["pr"] = {
+        "number": number,
+        "author": pr.get("user", {}).get("login"),
+        "head_sha": head,
+        "labels": [label.get("name") for label in pr.get("labels", [])],
+        "title": pr.get("title"),
+        "url": pr.get("html_url"),
     }
-    await _dispatch(synthetic)
+    if mark_emitted(store, f"review-requested:{repo}:{number}:{head}"):
+        await _dispatch(event)
 
 
 @app.get("/healthz")
@@ -195,6 +266,9 @@ async def github_webhook(
     payload = json.loads(body)
     events = normalize(x_github_event, payload)
     for event in events:
+        if event["type"] == "pr.review_requested":
+            _spawn(_verify_review_request(event))
+            continue
         await _dispatch(event)
         if event["type"] == "ci.completed":
             _spawn(_reconcile_ci(event))

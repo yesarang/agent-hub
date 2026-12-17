@@ -218,3 +218,33 @@ def test_evaluate_ci_rules():
     # Optional failure does not block when required set is named.
     assert evaluate_ci([run("a"), run("opt", conclusion="failure")],
                        required={"a"}) == "green"
+
+
+def test_mark_emitted_once(tmp_path):
+    from agent_hub.store import Store, mark_emitted
+
+    store = Store(str(tmp_path / "emitted.db"))
+    assert mark_emitted(store, "ci:o/r:1:abc:green") is True
+    assert mark_emitted(store, "ci:o/r:1:abc:green") is False
+    assert mark_emitted(store, "ci:o/r:2:abc:green") is True
+
+
+def test_review_requested_exact_line():
+    from agent_hub.normalize import normalize
+
+    def payload(body):
+        return {
+            "action": "created",
+            "repository": {"full_name": "o/r"},
+            "sender": {"login": "builder"},
+            "issue": {"number": 7, "pull_request": {"url": "x"}},
+            "comment": {"body": body, "user": {"login": "builder"},
+                        "html_url": "x"},
+        }
+
+    types = [e["type"] for e in normalize(
+        "issue_comment", payload("Review requested on abc1234"))]
+    assert types == ["pr.comment", "pr.review_requested"]
+    types = [e["type"] for e in normalize(
+        "issue_comment", payload("please review, CI green soon"))]
+    assert types == ["pr.comment"]

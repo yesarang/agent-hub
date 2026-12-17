@@ -206,6 +206,9 @@ reliable if both are unambiguous, so they are defined exactly.
   review request for an old head never satisfies a gate for the new head.
 - If reconciliation cannot fetch the full check set, emit nothing and
   retry on the next CI event for that SHA; never guess green.
+- Green and red can both fire for one SHA (a rerun flips the verdict).
+  Each fires at most once per (PR, SHA); a `condition.all` gate uses the
+  latest verdict, so red-then-green opens the gate.
 
 **`pr.review_requested`**
 
