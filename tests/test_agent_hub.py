@@ -473,3 +473,29 @@ def test_hub_http_hardening(monkeypatch):
     resp = client.post("/webhooks/github", json={},
                        headers={"X-GitHub-Event": "ping"})
     assert resp.status_code == 503
+
+
+def test_webhook_bearer_auth_header():
+    import asyncio
+
+    import httpx
+
+    from agent_hub.webhook_delivery import deliver_webhook
+
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200)
+
+    async def run(target):
+        transport = httpx.MockTransport(handler)
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await deliver_webhook(
+                target, {"id": "evt2", "type": "ping"}, client=client)
+
+    base = {"url": "https://agent.example.com/hook", "secret": "k3y"}
+    assert asyncio.run(run({**base, "auth": "bearer"})) is True
+    assert seen[-1].headers["Authorization"] == "Bearer k3y"
+    assert asyncio.run(run(base)) is True
+    assert "Authorization" not in seen[-1].headers

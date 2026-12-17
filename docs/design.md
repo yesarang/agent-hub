@@ -101,6 +101,9 @@ webhook delivery target instead of the daemon path:
   `X-Agent-Hub-Delivery` (stable event id, for receiver-side
   idempotency), and `X-Agent-Hub-Signature-256`
   (`sha256=<HMAC-SHA256 of the raw body with the subscription secret>`).
+  A target may set `auth: "bearer"` to also send the secret itself as
+  `Authorization: Bearer <secret>` (for receivers that authenticate
+  that way); the target URL must be https, enforced at load.
 - Receivers verify by recomputing the HMAC over the raw request body
   and comparing in constant time, then deduplicate by delivery id.
 - Non-2xx responses and timeouts are retried with bounded exponential

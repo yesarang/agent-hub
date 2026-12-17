@@ -23,6 +23,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import sys
+from urllib.parse import urlsplit
 from typing import Any
 
 import httpx
@@ -57,6 +59,10 @@ async def deliver_webhook(
         # GitHub-style alias so receivers that verify X-Hub-Signature-256
         # natively (same sha256=<hex> format) work without custom code.
         headers["X-Hub-Signature-256"] = signature
+        if target.get("auth") == "bearer":
+            # Some receivers (e.g. Cursor automations) authenticate with
+            # Authorization: Bearer <key> instead of an HMAC signature.
+            headers["Authorization"] = f"Bearer {secret}"
 
     own_client = client is None
     client = client or httpx.AsyncClient(timeout=10)
@@ -67,8 +73,12 @@ async def deliver_webhook(
                                              headers=headers)
                 if 200 <= response.status_code < 300:
                     return True
-            except httpx.HTTPError:
-                pass
+                print(f"webhook delivery to {urlsplit(target['url']).hostname} "
+                      f"failed: HTTP {response.status_code}",
+                      file=sys.stderr)
+            except httpx.HTTPError as exc:
+                print(f"webhook delivery error: {type(exc).__name__}",
+                      file=sys.stderr)
             if attempt + 1 < MAX_ATTEMPTS:
                 await sleep(BASE_DELAY_SECS * (2 ** attempt))
         return False
@@ -84,3 +94,5 @@ def validate_target(target: dict[str, Any]) -> None:
         raise ValueError(f"webhook target url must be https: {url!r}")
     if not target.get("secret"):
         raise ValueError("webhook target requires a signing secret")
+    if target.get("auth") not in (None, "bearer"):
+        raise ValueError(f"unsupported webhook auth: {target.get('auth')!r}")
