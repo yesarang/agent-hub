@@ -98,9 +98,12 @@ def _effective_subs(agent: str) -> list[dict[str, Any]]:
         return subs
     if subs:
         return [{**sub, "delivery": target} for sub in subs]
-    return [{"events": ["pr.opened", "pr.comment", "pr.review",
-                        "pr.merged", "pr.closed", "issue.opened",
-                        "issue.comment", "issue.closed"],
+    return [{"events": ["pr.opened", "pr.synchronized", "pr.comment",
+                        "pr.review", "pr.review_comment",
+                        "pr.review_requested", "pr.labeled",
+                        "pr.unlabeled", "pr.merged", "pr.closed",
+                        "pr.ci_green", "pr.ci_red", "ci.completed",
+                        "issue.opened", "issue.comment", "issue.closed"],
              "delivery": target}]
 
 
@@ -140,6 +143,10 @@ async def _webhook_retry_worker() -> None:
             ]
             if targets:
                 await _deliver_webhooks(agent, targets, event)
+        for agent, target in list(_dynamic_webhooks.items()):
+            for event in store.pending(agent):
+                if await deliver_webhook(target, event):
+                    store.ack(agent, event["id"])
 
 
 @app.on_event("startup")

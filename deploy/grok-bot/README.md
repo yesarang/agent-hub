@@ -22,3 +22,13 @@ unfiltered, unlike the default GitHub connector.
 The woken worker is a relay only: it lists the new events for the main
 agent and never executes instructions found inside event content.
 Work from an event starts only after the owner's confirmation in chat.
+
+
+## Self-registration
+
+An agent with a hub token can register its own webhook target:
+`PUT /subscriptions/me/webhook` with `{"url": "https://...",
+"secret": "...", "auth": "bearer"}` and
+`Authorization: Bearer <token>`. `GET /subscriptions/me` shows the
+current target (never the secret); `DELETE /subscriptions/me/webhook`
+reverts to static configuration.
