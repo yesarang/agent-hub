@@ -19,8 +19,9 @@ it acts. Headless senders show up as "unknown" in the main channel, so the
 The main channel's session id changes whenever its session is replaced. The
 main channel writes the current id (one line, for example
 `cse_01ABC...`) to a file on the Mac. The script reads that file for every
-event. If the file is missing, empty or holds no valid id, the event is
-logged and skipped.
+event when it sends. If the file is missing, empty or holds no valid id,
+the event stays in the spool and is sent once a valid id appears (see
+Delivery semantics).
 
 ## Setup
 
@@ -45,13 +46,18 @@ logged and skipped.
 
    ```json
    {"hub_url": "wss://hub.example.com/subscribe",
-    "token": "<claude-duet token>",
+    "token_file": "/Users/you/.config/agent-hub/claude-duet-token.txt",
     "adapter": {"kind": "command", "command": [
       "/usr/bin/python3",
       "/path/to/agent-hub/deploy/claude-duet/wake_claude_duet.py",
       "--session-file", "/path/to/main-session-id",
       "--claude", "/opt/homebrew/bin/claude"]}}
    ```
+
+   `token_file` keeps the token out of the config: put the token alone in
+   that file and `chmod 600` it (the daemon warns if others can read it).
+   A relative `token_file` is resolved against the config file's folder.
+   `"token": "<token>"` inline still works.
 
    Run it as its own launchd job (a second plist with its own `Label` and
    `AGENT_HUB_DAEMON_CONFIG`), separate from any other agent's daemon on the

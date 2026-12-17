@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,7 +13,7 @@ spec = importlib.util.spec_from_file_location("wake_claude_duet", SCRIPT)
 wake = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wake)
 
-SESSION = "cse_01WTmfe25dVw4eyxaij135z1"
+SESSION = "cse_01EXAMPLE00000000000000"
 
 
 def pr_event(**pr):
@@ -91,8 +92,9 @@ def test_read_session_id():
 
 def test_claude_command_allows_only_sendmessage():
     command = wake.build_claude_command("/bin/claude", SESSION, "agent-hub: x a/b")
-    assert command[:5] == ["/bin/claude", "-p", "--allowedTools", "SendMessage", "--"]
-    assert SESSION in command[5] and "<<<\nagent-hub: x a/b\n>>>" in command[5]
+    assert command[:7] == ["/bin/claude", "-p", "--tools", "SendMessage",
+                           "--allowedTools", "SendMessage", "--"]
+    assert SESSION in command[7] and "<<<\nagent-hub: x a/b\n>>>" in command[7]
 
 
 class Env:
@@ -293,6 +295,7 @@ def test_daemon_reads_token_from_token_file():
     with tempfile.TemporaryDirectory() as tmp:
         token_file = Path(tmp) / "token.txt"
         token_file.write_text("secret-token\n")
+        os.chmod(token_file, 0o600)
         config = Path(tmp) / "daemon.json"
         config.write_text(json.dumps({"hub_url": "ws://x", "token_file": str(token_file),
                                       "adapter": {"kind": "file", "dir": tmp}}))
@@ -307,3 +310,65 @@ def test_daemon_reads_token_from_token_file():
             pass
         else:
             raise AssertionError("missing token must fail")
+
+
+def test_message_for_batch_event():
+    event = {"type": "batch", "repo": "yesarang/taxy",
+             "pr": {"number": 42, "url": "https://github.com/yesarang/taxy/pull/42"},
+             "events": [{}, {}, {}]}
+    assert wake.build_message(event) == (
+        "agent-hub: batch(3) yesarang/taxy#42 https://github.com/yesarang/taxy/pull/42")
+    assert wake.build_message({"type": "x" * 30 + ".y", "repo": "a/b"}) is None
+
+
+def test_spool_remove_keeps_identical_entry_that_arrived_during_send():
+    env = Env()
+    event = {"type": "pr.comment", "repo": "yesarang/taxy"}  # no id -> "?"
+    run_wake(env, event)
+    first = wake.spool_read(env.spool)
+    run_wake(env, event)  # same line again while the first is being sent
+    assert len(wake.spool_read(env.spool)) == 2
+    wake.spool_remove(env.spool, first)
+    left = wake.spool_read(env.spool)
+    assert len(left) == 1 and left[0]["key"] != first[0]["key"]
+    env.close()
+
+
+def test_spool_remove_legacy_entries_one_per_sent_copy():
+    env = Env()
+    legacy = {"id": "?", "line": "agent-hub: pr.comment a/b"}
+    env.spool.write_text((json.dumps(legacy) + "\n") * 2)
+    wake.spool_remove(env.spool, [legacy])
+    assert wake.spool_read(env.spool) == [legacy]
+    env.close()
+
+
+def test_success_needs_stdout_json_true():
+    env = Env()
+    cases = [("", '{"success":true}', False),       # stderr only: not success
+             ('{"success" :\ttrue}', "", True),     # any JSON whitespace
+             ('{"success":false}', "", False)]
+    for stdout, stderr, expected in cases:
+        done = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=stderr)
+        with mock.patch.object(wake.subprocess, "run", return_value=done), quiet():
+            assert wake.send_once(env.args, SESSION, "agent-hub: x a/b") is expected
+    env.close()
+
+
+def test_daemon_token_file_relative_path_and_mode_warning():
+    sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+    from agent_hub.daemon import load_config
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "token.txt").write_text("rel-token\n")
+        os.chmod(Path(tmp) / "token.txt", 0o644)
+        config = Path(tmp) / "daemon.json"
+        config.write_text(json.dumps({"hub_url": "ws://x", "token_file": "token.txt"}))
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            assert load_config(str(config))["token"] == "rel-token"
+        assert "chmod 600" in err.getvalue()
+        os.chmod(Path(tmp) / "token.txt", 0o600)
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            load_config(str(config))
+        assert err.getvalue() == ""

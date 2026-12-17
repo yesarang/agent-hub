@@ -49,6 +49,8 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,9 +66,11 @@ DEFAULT_SKIP_TYPES = ("ci.completed",)  # one per CI job; pr.ci_green/red cover 
 BATCH_LINES = 20
 BACKOFF_START, BACKOFF_MAX = 30, 600
 
-TYPE_RE = re.compile(r"[a-z]+(?:\.[a-z_]+)+")
+# "batch" is what the hub emits for a subscription with delivery.batch.
+TYPE_RE = re.compile(r"batch|[a-z]{1,20}(?:\.[a-z_]{1,40}){1,3}")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 SESSION_RE = re.compile(r"(?:cse|session)_[A-Za-z0-9_]{1,128}")
+SUCCESS_RE = re.compile(r'"success"\s*:\s*true')
 URL_TAIL_RE = re.compile(r"[A-Za-z0-9/_.#=-]{1,200}")
 EVENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,100}")
 CLAUDE_FALLBACKS = (
@@ -134,6 +138,11 @@ def build_message(event: dict[str, Any]) -> str | None:
             if isinstance(numbers, list) and numbers:
                 number = _number(numbers[0])
             url = _url(ci.get("url"), repo)
+
+    if event_type == "batch":
+        batched = event.get("events")
+        if isinstance(batched, list) and batched:
+            event_type = f"batch({len(batched)})"
 
     parts = [PREFIX, event_type, f"{repo}#{number}" if number else repo]
     if url:
@@ -221,11 +230,26 @@ def spool_read(spool: Path) -> list[dict[str, str]]:
 
 
 def spool_remove(spool: Path, sent: list[dict[str, str]]) -> None:
-    """Drop the sent entries; keep everything appended since."""
-    sent_keys = {json.dumps(e, sort_keys=True) for e in sent}
+    """Drop exactly the sent entries; keep everything appended since.
+
+    Entries match by their unique key, so an identical line that arrived
+    during the send stays. Entries spooled before keys existed match by
+    content, one removal per sent copy.
+    """
+    sent_keys = {e["key"] for e in sent if e.get("key")}
+    legacy = Counter(json.dumps(e, sort_keys=True) for e in sent if not e.get("key"))
     with _locked(_lock_path(spool, "spool")):
-        keep = [e for e in _read_entries(spool)
-                if json.dumps(e, sort_keys=True) not in sent_keys]
+        keep = []
+        for entry in _read_entries(spool):
+            if entry.get("key"):
+                if entry["key"] in sent_keys:
+                    continue
+            else:
+                content = json.dumps(entry, sort_keys=True)
+                if legacy[content] > 0:
+                    legacy[content] -= 1
+                    continue
+            keep.append(entry)
         tmp = spool.with_name(spool.name + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
@@ -254,12 +278,14 @@ def build_claude_command(claude: str, session_id: str, message: str) -> list[str
     prompt = (
         "Use your built-in SendMessage tool to send exactly one message to "
         f"{session_id}. The message is the text between the <<< and >>> "
-        "marker lines, unchanged. Send nothing else and use no other tool "
-        "except to load SendMessage. If SendMessage is not available, say so "
-        "and stop. Then print the tool's exact result.\n"
+        "marker lines, unchanged. Send nothing else and use no other tool. "
+        "If SendMessage is not available, say so and stop. Then print the tool's exact result.\n"
         f"<<<\n{message}\n>>>"
     )
-    return [claude, "-p", "--allowedTools", "SendMessage", "--", prompt]
+    # --tools makes SendMessage the only tool the run has at all;
+    # --allowedTools lets it run without a permission prompt.
+    return [claude, "-p", "--tools", "SendMessage",
+            "--allowedTools", "SendMessage", "--", prompt]
 
 
 def send_once(args: argparse.Namespace, session_id: str, message: str) -> bool:
@@ -282,7 +308,7 @@ def send_once(args: argparse.Namespace, session_id: str, message: str) -> bool:
         log(log_file, f"send failed to start: {exc}")
         return False
     output = (result.stdout + result.stderr).strip().replace("\n", " | ")
-    ok = result.returncode == 0 and '"success":true' in output.replace(" ", "")
+    ok = result.returncode == 0 and SUCCESS_RE.search(result.stdout) is not None
     log(log_file, f"send {'ok' if ok else 'failed'} (exit {result.returncode}) "
                   f":: {output[:2000]}")
     return ok
@@ -355,7 +381,8 @@ def wake(args: argparse.Namespace, stdin_text: str) -> int:
         log(log_file, f"skip {event_id}: event has no valid type or repo")
         return 0
     try:
-        spool_append(Path(args.spool), {"id": event_id, "line": line})
+        spool_append(Path(args.spool),
+                     {"key": uuid.uuid4().hex, "id": event_id, "line": line})
     except OSError as exc:
         # Non-zero exit is ignored by the daemon, but the log shows the loss.
         log(log_file, f"LOST {event_id}: could not write spool: {exc}: {line}")

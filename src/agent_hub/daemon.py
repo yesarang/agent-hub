@@ -78,8 +78,14 @@ async def run(config: dict[str, Any]) -> None:
 def load_config(path: str) -> dict[str, Any]:
     config = json.loads(Path(path).read_text())
     if not config.get("token") and config.get("token_file"):
-        config["token"] = (
-            Path(config["token_file"]).expanduser().read_text().strip())
+        token_file = Path(config["token_file"]).expanduser()
+        if not token_file.is_absolute():
+            # Relative to the config, not the CWD (launchd starts in /).
+            token_file = Path(path).parent / token_file
+        if token_file.stat().st_mode & 0o077:
+            print(f"agent-hub daemon: warning: {token_file} is readable by "
+                  "other users; chmod 600 it", file=sys.stderr)
+        config["token"] = token_file.read_text().strip()
     if not config.get("token"):
         raise ValueError(f"{path}: set token or token_file")
     return config
