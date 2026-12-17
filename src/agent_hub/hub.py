@@ -10,6 +10,7 @@ Env:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -19,8 +20,8 @@ from typing import Any
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from .normalize import normalize
-from .webhook_delivery import deliver_webhook
-from .store import Store, matches
+from .webhook_delivery import deliver_webhook, validate_target
+from .store import Store, matches, pending_for_suffix
 
 app = FastAPI(title="agent-hub")
 store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
@@ -29,6 +30,11 @@ SUBSCRIPTIONS: dict[str, list[dict[str, Any]]] = {}
 _subs_path = os.environ.get("AGENT_HUB_SUBSCRIPTIONS")
 if _subs_path and os.path.exists(_subs_path):
     SUBSCRIPTIONS = json.loads(open(_subs_path).read())
+    for _agent, _subs in SUBSCRIPTIONS.items():
+        for _sub in _subs:
+            _delivery = _sub.get("delivery", {})
+            if _delivery.get("kind") == "webhook":
+                validate_target(_delivery)  # https + secret required
 
 _connections: dict[str, WebSocket] = {}
 
@@ -40,6 +46,34 @@ def _agent_for_token(token: str | None) -> str | None:
         if hmac.compare_digest(token, expected):
             return agent
     return None
+
+
+
+async def _deliver_webhooks(agent: str, targets: list[dict[str, Any]],
+                            event: dict[str, Any]) -> None:
+    results = [await deliver_webhook(target, event) for target in targets]
+    if all(results):
+        store.ack(f"{agent}#webhook", event["id"])
+
+
+async def _webhook_retry_worker() -> None:
+    """Periodically retry unacked webhook deliveries (incl. after restart)."""
+    while True:
+        await asyncio.sleep(60)
+        for key, event in pending_for_suffix(store, "#webhook"):
+            agent = key[: -len("#webhook")]
+            targets = [
+                sub["delivery"] for sub in SUBSCRIPTIONS.get(agent, [])
+                if sub.get("delivery", {}).get("kind") == "webhook"
+                and matches(sub, event)
+            ]
+            if targets:
+                await _deliver_webhooks(agent, targets, event)
+
+
+@app.on_event("startup")
+async def _start_retry_worker() -> None:
+    asyncio.create_task(_webhook_retry_worker())
 
 
 @app.get("/healthz")
@@ -69,23 +103,28 @@ async def github_webhook(
             matching = [sub for sub in subs if matches(sub, event)]
             if not matching:
                 continue
-            store.queue_delivery(agent, event["id"])
             webhook_targets = [
                 sub["delivery"] for sub in matching
                 if sub.get("delivery", {}).get("kind") == "webhook"
             ]
+            daemon_matching = [
+                sub for sub in matching
+                if sub.get("delivery", {}).get("kind") != "webhook"
+            ]
             if webhook_targets:
-                results = [await deliver_webhook(target, event)
-                           for target in webhook_targets]
-                if all(results):
-                    store.ack(agent, event["id"])
-                continue
-            ws = _connections.get(agent)
-            if ws is not None:
-                try:
-                    await ws.send_json(event)
-                except Exception:
-                    _connections.pop(agent, None)
+                # Tracked separately from daemon delivery; runs in the
+                # background so the GitHub handler returns promptly.
+                store.queue_delivery(f"{agent}#webhook", event["id"])
+                asyncio.create_task(
+                    _deliver_webhooks(agent, webhook_targets, event))
+            if daemon_matching:
+                store.queue_delivery(agent, event["id"])
+                ws = _connections.get(agent)
+                if ws is not None:
+                    try:
+                        await ws.send_json(event)
+                    except Exception:
+                        _connections.pop(agent, None)
     return {"events": [e["type"] for e in events]}
 
 

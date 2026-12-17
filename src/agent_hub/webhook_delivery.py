@@ -71,3 +71,12 @@ async def deliver_webhook(
     finally:
         if own_client:
             await client.aclose()
+
+
+def validate_target(target: dict[str, Any]) -> None:
+    """Reject unsigned or non-HTTPS webhook targets at load time."""
+    url = target.get("url", "")
+    if not url.startswith("https://"):
+        raise ValueError(f"webhook target url must be https: {url!r}")
+    if not target.get("secret"):
+        raise ValueError("webhook target requires a signing secret")

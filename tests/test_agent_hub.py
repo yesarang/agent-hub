@@ -133,3 +133,28 @@ def test_webhook_delivery_signing_and_retry():
     assert len(calls) == 3
     assert calls[0].headers["X-Agent-Hub-Delivery"] == "evt1"
     assert calls[0].headers["X-Agent-Hub-Signature-256"] == expected
+
+
+def test_webhook_target_validation_and_pending_retry(tmp_path):
+    import pytest
+
+    from agent_hub.store import Store, pending_for_suffix
+    from agent_hub.webhook_delivery import validate_target
+
+    validate_target({"url": "https://agent.example.com/hook", "secret": "s"})
+    with pytest.raises(ValueError):
+        validate_target({"url": "http://agent.example.com/hook", "secret": "s"})
+    with pytest.raises(ValueError):
+        validate_target({"url": "https://agent.example.com/hook"})
+
+    store = Store(str(tmp_path / "retry.db"))
+    event = {"id": "evt9", "type": "pr.opened", "repo": "o/r"}
+    store.append(event)
+    store.queue_delivery("grok#webhook", "evt9")
+    store.queue_delivery("grok", "evt9")
+    pending = pending_for_suffix(store, "#webhook")
+    assert [(agent, e["id"]) for agent, e in pending] == [("grok#webhook", "evt9")]
+    store.ack("grok#webhook", "evt9")
+    assert pending_for_suffix(store, "#webhook") == []
+    # Daemon delivery for the same agent is tracked separately.
+    assert [e["id"] for e in store.pending("grok")] == ["evt9"]
