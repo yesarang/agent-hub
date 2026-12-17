@@ -57,6 +57,10 @@ async def deliver_webhook(
         # GitHub-style alias so receivers that verify X-Hub-Signature-256
         # natively (same sha256=<hex> format) work without custom code.
         headers["X-Hub-Signature-256"] = signature
+        if target.get("auth") == "bearer":
+            # Some receivers (e.g. Cursor automations) authenticate with
+            # Authorization: Bearer <key> instead of an HMAC signature.
+            headers["Authorization"] = f"Bearer {secret}"
 
     own_client = client is None
     client = client or httpx.AsyncClient(timeout=10)
