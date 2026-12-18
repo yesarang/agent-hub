@@ -538,10 +538,13 @@ async def signup_status(agent: str,
         raise HTTPException(401, "invalid secret")
     if row[1] == "approved" and row[2]:
         with store._lock:
-            store._conn.execute(
-                "UPDATE signups SET token=NULL WHERE agent=?", (agent,))
+            cur = store._conn.execute(
+                "UPDATE signups SET token=NULL WHERE agent=? AND token=?",
+                (agent, row[2]))
             store._conn.commit()
-        return {"agent": agent, "status": "approved", "token": row[2]}
+        if cur.rowcount == 1:
+            return {"agent": agent, "status": "approved", "token": row[2]}
+        return {"agent": agent, "status": "approved"}
     return {"agent": agent, "status": row[1]}
 
 
