@@ -567,6 +567,36 @@ async def put_my_subscription(request: Request,
     return {"agent": agent, "subscriptions": len(subs)}
 
 
+@app.delete("/subscriptions/me")
+async def delete_my_subscription(authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    _dynamic_subs.pop(agent, None)
+    _dynamic_webhooks.pop(agent, None)
+    with store._lock:
+        store._conn.execute(
+            "DELETE FROM dynamic_subscriptions WHERE agent=?", (agent,))
+        store._conn.execute(
+            "DELETE FROM dynamic_webhooks WHERE agent=?", (agent,))
+        store._conn.commit()
+    return {"agent": agent, "deleted": True}
+
+
+@app.delete("/signup/me")
+async def delete_me(authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    _dynamic_subs.pop(agent, None)
+    _dynamic_webhooks.pop(agent, None)
+    with store._lock:
+        for table in ("dynamic_subscriptions", "dynamic_webhooks",
+                      "signups"):
+            store._conn.execute(
+                f"DELETE FROM {table} WHERE agent=?", (agent,))
+        store._conn.execute(
+            "UPDATE agent_tokens SET token_hash='' WHERE agent=?", (agent,))
+        store._conn.commit()
+    return {"agent": agent, "deleted": True}
+
+
 @app.get("/healthz")
 async def healthz() -> dict[str, str]:
     return {"status": "ok"}
