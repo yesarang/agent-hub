@@ -878,7 +878,8 @@ async def github_webhook(
             if event.get("repo") and isinstance(number, int):
                 # After dispatch, so the child still gets this event; the
                 # sweeper removes the revoked token and its state later.
-                delegation.close_pr(store, event["repo"], number)
+                delegation.close_pr(store, event["repo"], number,
+                                    keep_event_id=event["id"])
     if x_github_delivery:
         record_github_delivery(store, x_github_delivery)
     return {"events": [e["type"] for e in events]}

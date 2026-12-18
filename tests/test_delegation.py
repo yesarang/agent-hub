@@ -439,3 +439,69 @@ def test_signup_name_rules(monkeypatch, tmp_path):
     assert c.post("/signup", content=b"{").status_code == 422
     assert c.post("/signup", json=["a"]).status_code == 422
     assert c.post("/signup", json={"agent": "ok-1"}).status_code == 200
+
+
+def test_closed_pr_queued_events_are_pruned(monkeypatch, tmp_path):
+    """A PR that leaves a multi-PR scope takes its queued events with it.
+
+    Websocket replay, the webhook retry worker and the batch flush all
+    read what is queued, so none of them can deliver it later. The
+    close event itself, and events that still touch an in-scope PR,
+    stay queued.
+    """
+    hub, c = _hub(monkeypatch, tmp_path)
+    lead = _lead(hub)
+    tok = _mint(c, lead, agent="two", prs=["o/r#5", "o/r#6"]).json()["token"]
+    r = c.put("/subscriptions/me", headers=_auth(tok), json={"subscriptions": [
+        {"events": ["pr.comment", "pr.closed", "ci.completed"],
+         "filter": {"repo": "o/r", "pr.number": 5}},
+        {"events": ["pr.comment"], "filter": {"repo": "o/r", "pr.number": 6}},
+        {"name": "reviews", "events": ["pr.review"],
+         "filter": {"repo": "o/r", "pr.number": 5},
+         "delivery": {"batch": {"max_wait": "1h"}}}]})
+    assert r.status_code == 200, r.text
+    # ci.completed has no pr field; it names its PRs in ci.pr_numbers.
+    hub._dynamic_subs["lead/two"][0]["filter"] = {"repo": "o/r"}
+    ci = {"id": "ci56", "type": "ci.completed", "repo": "o/r",
+          "ci": {"pr_numbers": [5, 6]}, "payload": {"raw": {}}}
+    for ev in (_event("pr.comment", number=5, eid="c5"),
+               _event("pr.comment", number=6, eid="c6"), ci,
+               _event("pr.review", number=5, eid="r5")):
+        asyncio.run(hub._dispatch(ev))
+    hub.store.queue_delivery("lead/two#webhook", "c5")  # a webhook retry
+    with hub.store._lock:
+        assert hub.store._conn.execute(
+            "SELECT COUNT(*) FROM batch_queue WHERE agent='lead/two'"
+        ).fetchone()[0] == 1
+
+    assert _pr_webhook(c, "closed", number=5).status_code == 200
+
+    ids = [e["id"] for e in hub.store.pending("lead/two")]
+    closed = [e["id"] for e in hub.store.pending("lead/two")
+              if e["type"] == "pr.closed"]
+    assert len(closed) == 1
+    assert ids == ["c6", "ci56", closed[0]]
+    assert hub.store.pending("lead/two#webhook") == []
+    with hub.store._lock:
+        assert hub.store._conn.execute(
+            "SELECT COUNT(*) FROM batch_queue WHERE agent='lead/two'"
+        ).fetchone()[0] == 0
+    # Websocket replay sends only what is left.
+    with c.websocket_connect("/subscribe", headers=_auth(tok)) as ws:
+        assert [ws.receive_json()["id"] for _ in ids] == ids
+
+
+def test_prune_leaves_other_agents_alone(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    lead = _lead(hub)
+    _mint(c, lead, agent="two", prs=["o/r#5", "o/r#6"])
+    whole = _mint(c, lead, agent="whole", repos=["o/r"]).json()["token"]
+    c.put("/subscriptions/me", headers=_auth(whole), json={"subscriptions": [
+        {"events": ["pr.comment"], "filter": {"repo": "o/r"}}]})
+    hub._dynamic_subs["lead/two"] = [{"events": ["pr.comment"]}]
+    asyncio.run(hub._dispatch(_event("pr.comment", number=5, eid="c5")))
+    _pr_webhook(c, "closed", number=5)
+    assert hub.store.pending("lead/two") == []
+    assert [e["id"] for e in hub.store.pending("lead/whole")] == ["c5"]
+    assert delegation.prune_out_of_scope(
+        hub.store, "lead/whole", {"repos": ["o/r"], "prs": []}) == 0

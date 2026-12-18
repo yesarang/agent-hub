@@ -308,7 +308,10 @@ operator, so the operator approves an agent once, not every agent.
 - **Expiry and cleanup.** Auth rejects a token past `expires_at`, and
   dispatch skips it. When `pr.merged` or `pr.closed` arrives, that PR
   leaves the scope of every PR-only child token (the child still gets
-  that event); a token left with no PR is revoked. A reopened PR does
+  that event); a token left with no PR is revoked. A token that keeps
+  other PRs also loses its queued deliveries and batched events that are
+  now out of scope, so websocket replay, webhook retries and batch
+  flushes can't deliver them later. A reopened PR does
   not come back into scope. Every `AGENT_HUB_SWEEP_SECONDS` (300), and
   at startup, the hub deletes expired or revoked child tokens together
   with their subscriptions, webhook targets, gate and batch state and
