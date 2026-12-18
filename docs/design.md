@@ -172,7 +172,14 @@ subscriptions:
   the same PR/issue. A new head push (`pr.synchronized`) resets the
   condition state.
 - `delivery.batch`: deliver once, after `max_wait` or after
-  `quiet_period` since the last event, whichever comes first.
+  `quiet_period` since the last event, whichever comes first. Each is a
+  non-negative number of seconds or `<n>s`, `<n>m`, `<n>h` or `<n>d`.
+- A `condition.all` or batch subscription needs a non-empty `name`,
+  because gate and batch state are kept per name. The two can't be
+  combined in one subscription.
+- The static file (`AGENT_HUB_SUBSCRIPTIONS`) and `PUT /subscriptions/me`
+  are checked by the same validator (`subscriptions.py`); the hub won't
+  start with an invalid static file, and the API answers 422.
 
 ### 6.1 Exact evaluation rules for synthetic events
 
