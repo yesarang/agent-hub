@@ -677,3 +677,36 @@ def test_queued_flush_and_override(monkeypatch, tmp_path):
         c.delete("/subscriptions/me/webhook", headers=h)
         assert hub._effective_subs("grok")[0]["delivery"]["url"] == \
             "https://static.example.com/x"
+
+
+def test_signup_and_subscription_api(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "hub6.db"))
+    monkeypatch.setenv("AGENT_HUB_TOKENS", "{}")
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    from fastapi.testclient import TestClient
+    c = TestClient(hub.app)
+    r = c.post("/signup", json={"agent": "new-agent"})
+    assert r.status_code == 200
+    secret = r.json()["secret"]
+    assert c.get("/signup/new-agent",
+                 params={"secret": secret}).json()["status"] == "pending"
+    from agent_hub.token_cli import issue
+    token = issue(hub.store, "new-agent")
+    with hub.store._lock:
+        hub.store._conn.execute(
+            "UPDATE signups SET status='approved', token=? WHERE agent=?",
+            (token, "new-agent"))
+        hub.store._conn.commit()
+    r = c.get("/signup/new-agent", params={"secret": secret})
+    assert r.json()["token"] == token
+    # token delivered once
+    assert "token" not in c.get(
+        "/signup/new-agent", params={"secret": secret}).json()
+    h = {"Authorization": f"Bearer {token}"}
+    r = c.put("/subscriptions/me", json={"subscriptions": [
+        {"events": ["pr.comment"], "filter": {"repo": "o/r"},
+         "delivery": "immediate"}]}, headers=h)
+    assert r.status_code == 200
+    assert hub._effective_subs("new-agent")[0]["events"] == ["pr.comment"]

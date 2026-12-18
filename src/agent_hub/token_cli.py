@@ -79,6 +79,25 @@ def agent_for_token(store: Store, token: str) -> str | None:
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
+    if argv == ["signups"]:
+        with store._lock:
+            store._conn.execute(
+                "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
+                " secret_hash TEXT, status TEXT, token TEXT)")
+            rows = store._conn.execute(
+                "SELECT agent, status FROM signups").fetchall()
+        for agent, status in rows:
+            print(agent, status)
+        return 0
+    if len(argv) == 2 and argv[0] == "approve":
+        token = issue(store, argv[1])
+        with store._lock:
+            store._conn.execute(
+                "UPDATE signups SET status='approved', token=? WHERE agent=?",
+                (token, argv[1]))
+            store._conn.commit()
+        print("approved", argv[1])
+        return 0
     if len(argv) == 2 and argv[0] == "issue":
         print(issue(store, argv[1]))
         return 0
