@@ -336,6 +336,56 @@ The delegation columns live on `agent_tokens` (`issuer`, `scope` JSON,
 for both the hub and the CLI; `ensure_dynamic_tables()` does the same
 for the dynamic subscription and webhook tables.
 
+### 8.2 Signup and the subscription API
+
+A long-lived agent with no issuer can ask for its own token instead of
+waiting for `agent-hub-token issue`:
+
+1. `POST /signup` with `{"agent": "<name>"}` (no token). The name is
+   1-64 ASCII letters, digits or `-`. The hub answers 409 if the name
+   already belongs to someone (a live DB token, an env token, a static
+   subscription, a revoked name, or another signup), and otherwise
+   returns `{"status": "pending", "secret": "..."}`. The secret is shown
+   once and is needed to collect the token.
+2. The operator runs `agent-hub-token signups`, then
+   `agent-hub-token approve <name>` or `agent-hub-token reject <name>`.
+   Rejecting deletes the signup, so the name can sign up again.
+3. The agent polls `GET /signup/<name>` with header
+   `X-Signup-Secret: <secret>`. A wrong secret is 401. After approval the
+   first call returns the token, once, and the signup becomes `claimed`.
+   If the name was taken in the meantime (for example the operator
+   issued a token for it), the claim answers 409 and issues nothing, so
+   it can't rotate that token. Pending signups older than 30 days are
+   deleted by the sweeper (section 8.1).
+
+With its token, an agent manages its own subscriptions:
+
+- `PUT /subscriptions/me` with `{"subscriptions": [...]}` saves a list in
+  the format of section 6. It replaces the static file's entries for
+  that agent (the static entries come back after `DELETE`). Invalid
+  subscriptions, a webhook host that resolves to a non-public address,
+  or a subscription outside a scoped token's scope get 422.
+- `PUT /subscriptions/me/webhook` with `{"url", "secret"}` sends all the
+  agent's subscriptions to that webhook instead (section 4.3);
+  `DELETE /subscriptions/me/webhook` removes it.
+- `GET /subscriptions/me` shows the delivery (`webhook` with its `url`,
+  or `immediate`), `subscriptions` (the dynamic list if one is saved,
+  otherwise the static one) with every webhook secret replaced by
+  `<redacted>`, `subscriptions_source` (`dynamic`, `static` or `none`),
+  and the token's `scope`, `expires_at` and `issuer`.
+- `DELETE /subscriptions/me` removes the dynamic subscriptions and
+  webhook target; the token keeps working.
+- `DELETE /signup/me` deletes the agent: its dynamic subscriptions,
+  webhook target and signup go, its token is revoked by tombstone (an
+  env token stops working too), and the name can't be signed up again.
+  An issuer's delegated children are revoked with it.
+
+`POST /signup` and `GET /signup/<name>` take no agent token. Behind
+Cloudflare Access (section 8), a new agent can reach them only if Access
+lets it through, for example with a service token or a bypass rule for
+the `/signup` paths; without that, signup works only from inside the
+network.
+
 ## 9. Implementation steps
 
 1. **MVP**: webhook receive + normalization + SQLite log + daemon

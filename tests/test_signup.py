@@ -1,0 +1,215 @@
+"""Signup, self-delete and GET /subscriptions/me (issue #37)."""
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+
+from agent_hub.token_cli import issue, main, revoke  # noqa: E402
+
+
+def _hub(monkeypatch, tmp_path, tokens=None, subscriptions=None):
+    monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "hub.db"))
+    monkeypatch.setenv("AGENT_HUB_TOKENS", json.dumps(tokens or {}))
+    if subscriptions is not None:
+        path = tmp_path / "subs.json"
+        path.write_text(json.dumps(subscriptions))
+        monkeypatch.setenv("AGENT_HUB_SUBSCRIPTIONS", str(path))
+    else:
+        monkeypatch.delenv("AGENT_HUB_SUBSCRIPTIONS", raising=False)
+    monkeypatch.setattr(
+        "socket.getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    from fastapi.testclient import TestClient
+    return hub, TestClient(hub.app)
+
+
+def _signup(c, agent="newbie"):
+    r = c.post("/signup", json={"agent": agent})
+    assert r.status_code == 200, r.text
+    return r.json()["secret"]
+
+
+def _status(c, secret, agent="newbie"):
+    return c.get(f"/signup/{agent}", headers={"X-Signup-Secret": secret})
+
+
+def _auth(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+# --- signup ----------------------------------------------------------------
+
+def test_wrong_or_missing_secret(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    _signup(c)
+    assert _status(c, "wrong").status_code == 401
+    assert c.get("/signup/newbie").status_code == 401
+    assert _status(c, "x", agent="nobody").status_code == 401
+
+
+def test_duplicate_signup(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    _signup(c)
+    assert c.post("/signup", json={"agent": "newbie"}).status_code == 409
+
+
+@pytest.mark.parametrize("taken_by", ["db", "env", "static", "revoked"])
+def test_signup_takeover_guards(monkeypatch, tmp_path, taken_by):
+    hub, c = _hub(
+        monkeypatch, tmp_path,
+        tokens={"newbie": "env-tok"} if taken_by == "env" else None,
+        subscriptions={"newbie": [{"events": ["pr.opened"]}]}
+        if taken_by == "static" else None)
+    if taken_by == "db":
+        issue(hub.store, "newbie")
+    if taken_by == "revoked":
+        revoke(hub.store, "newbie")
+    assert c.post("/signup", json={"agent": "newbie"}).status_code == 409
+
+
+def test_claim_is_one_time(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    secret = _signup(c)
+    assert _status(c, secret).json() == {"agent": "newbie",
+                                         "status": "pending"}
+    assert main(["approve", "newbie"]) == 0
+    token = _status(c, secret).json()["token"]
+    assert c.get("/subscriptions/me", headers=_auth(token)).status_code == 200
+    again = _status(c, secret).json()
+    assert "token" not in again and again["status"] == "claimed"
+
+
+def test_claim_does_not_rotate_a_token_issued_after_signup(monkeypatch,
+                                                           tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    secret = _signup(c)
+    assert main(["approve", "newbie"]) == 0
+    operator_token = issue(hub.store, "newbie")
+    r = _status(c, secret)
+    assert r.status_code == 409 and "token" not in r.text
+    # the operator's token still works
+    assert c.get("/subscriptions/me",
+                 headers=_auth(operator_token)).status_code == 200
+
+
+def test_revoke_before_claim(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    secret = _signup(c)
+    assert main(["approve", "newbie"]) == 0
+    assert main(["revoke", "newbie"]) == 0
+    r = _status(c, secret)
+    assert r.status_code == 401 and "token" not in r.text
+
+
+def test_cli_signups_approve_and_reject(monkeypatch, tmp_path, capsys):
+    hub, c = _hub(monkeypatch, tmp_path)
+    secret = _signup(c, "a1")
+    _signup(c, "a2")
+    assert main(["signups"]) == 0
+    assert capsys.readouterr().out.split("\n")[:2] == ["a1 pending",
+                                                       "a2 pending"]
+    assert main(["reject", "a2"]) == 0
+    assert main(["reject", "a2"]) == 1  # no such signup
+    assert main(["approve", "nobody"]) == 1
+    assert main(["approve", "a1"]) == 0
+    assert main(["approve", "a1"]) == 1  # not pending any more
+    assert "signup not pending" in capsys.readouterr().out
+    assert _status(c, secret, "a1").json()["token"]
+    # a rejected name can sign up again
+    assert c.post("/signup", json={"agent": "a2"}).status_code == 200
+
+
+# --- DELETE endpoints --------------------------------------------------------
+
+def test_delete_my_subscriptions(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path, tokens={"grok": "t"})
+    h = _auth("t")
+    assert c.put("/subscriptions/me", json={"subscriptions": [
+        {"events": ["pr.opened"]}]}, headers=h).status_code == 200
+    assert c.put("/subscriptions/me/webhook", json={
+        "url": "https://agent.example.com/hook", "secret": "s"},
+        headers=h).status_code == 200
+    assert c.delete("/subscriptions/me", headers=h).json() == {
+        "agent": "grok", "deleted": True}
+    body = c.get("/subscriptions/me", headers=h).json()
+    assert body["delivery"] == "immediate" and body["subscriptions"] == []
+    # the token still works: only the subscriptions went
+    assert c.get("/subscriptions/me", headers=h).status_code == 200
+
+
+@pytest.mark.parametrize("kind", ["env", "db", "signup"])
+def test_delete_me_revokes_the_token(monkeypatch, tmp_path, kind):
+    hub, c = _hub(monkeypatch, tmp_path,
+                  tokens={"grok": "env-tok"} if kind == "env" else None)
+    if kind == "env":
+        token = "env-tok"
+    elif kind == "db":
+        token = issue(hub.store, "grok")
+    else:
+        secret = _signup(c, "grok")
+        main(["approve", "grok"])
+        token = _status(c, secret, "grok").json()["token"]
+    h = _auth(token)
+    assert c.put("/subscriptions/me", json={"subscriptions": [
+        {"events": ["pr.opened"]}]}, headers=h).status_code == 200
+    assert c.delete("/signup/me", headers=h).json() == {
+        "agent": "grok", "deleted": True}
+    assert c.get("/subscriptions/me", headers=h).status_code == 401
+    assert "grok" not in hub._dynamic_subs
+    with hub.store._lock:
+        assert hub.store._conn.execute(
+            "SELECT count(*) FROM dynamic_subscriptions").fetchone()[0] == 0
+        assert hub.store._conn.execute(
+            "SELECT count(*) FROM signups").fetchone()[0] == 0
+    # and the name can't be signed up again by someone else
+    assert c.post("/signup", json={"agent": "grok"}).status_code == 409
+
+
+# --- GET /subscriptions/me ----------------------------------------------------
+
+def test_get_shows_dynamic_subscriptions_redacted(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path, tokens={"grok": "t"})
+    h = _auth("t")
+    subs = [{"name": "b", "events": ["pr.comment"],
+             "delivery": {"batch": {"max_wait": "1h"}}},
+            {"events": ["pr.opened"],
+             "delivery": {"kind": "webhook",
+                          "url": "https://agent.example.com/hook",
+                          "secret": "s3cr3t"}}]
+    assert c.put("/subscriptions/me", json={"subscriptions": subs},
+                 headers=h).status_code == 200
+    r = c.get("/subscriptions/me", headers=h)
+    body = r.json()
+    assert "s3cr3t" not in r.text
+    assert body["subscriptions_source"] == "dynamic"
+    assert body["subscriptions"][0] == subs[0]
+    assert body["subscriptions"][1]["delivery"] == {
+        "kind": "webhook", "url": "https://agent.example.com/hook",
+        "secret": "<redacted>"}
+    # the saved subscription keeps its real secret
+    assert hub._dynamic_subs["grok"][1]["delivery"]["secret"] == "s3cr3t"
+
+
+def test_get_shows_static_subscriptions_redacted(monkeypatch, tmp_path):
+    static = [{"events": ["pr.opened"],
+               "delivery": {"kind": "webhook",
+                            "url": "https://agent.example.com/hook",
+                            "secret": "static-secret"}}]
+    hub, c = _hub(monkeypatch, tmp_path, tokens={"grok": "t", "lumi": "u"},
+                  subscriptions={"grok": static})
+    r = c.get("/subscriptions/me", headers=_auth("t"))
+    assert "static-secret" not in r.text
+    body = r.json()
+    assert body["subscriptions_source"] == "static"
+    assert body["source"] == "static" and body["delivery"] == "webhook"
+    assert body["subscriptions"][0]["delivery"]["secret"] == "<redacted>"
+    other = c.get("/subscriptions/me", headers=_auth("u")).json()
+    assert other["subscriptions"] == []
+    assert other["subscriptions_source"] == "none"
