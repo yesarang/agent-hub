@@ -524,7 +524,7 @@ async def signup(request: Request):
             "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
             " secret_hash TEXT, status TEXT, token TEXT)")
         cur = store._conn.execute(
-            "INSERT OR IGNORE INTO signups VALUES (?, ?, 'pending', NULL)",
+            "INSERT OR IGNORE INTO signups (agent, secret_hash, status, token) VALUES (?, ?, 'pending', NULL)",
             (agent, hash_token(secret)))
         store._conn.commit()
     if cur.rowcount == 0:
