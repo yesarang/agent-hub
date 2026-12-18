@@ -784,10 +784,9 @@ async def delete_me(authorization: str | None = Header(None)):
         ensure_agent_tokens_table(store._conn)
         children = [r[0] for r in store._conn.execute(
             "SELECT agent FROM agent_tokens WHERE issuer=?", (agent,))]
+    # revoke() also deletes the agent's and its children's subscriptions,
+    # webhook targets, gate and batch state and queued deliveries.
     revoke(store, agent)
-    # Subscriptions, webhook target, gate and batch state, and queued
-    # deliveries, so a later holder of the name gets no replay.
-    delegation.purge_agent(store, agent)
     for name in [agent, *children]:
         _forget(name)
     return {"agent": agent, "deleted": True}
