@@ -54,9 +54,7 @@ def revoke(store: Store, agent: str) -> bool:
             "INSERT INTO agent_tokens (agent, token_hash) VALUES (?, '')"
             " ON CONFLICT(agent) DO UPDATE SET token_hash = ''",
             (agent,))
-        store._conn.execute(
-            "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-            " secret_hash TEXT, status TEXT, token TEXT)")
+        ensure_signups_table(store._conn)
         store._conn.execute(
             "DELETE FROM signups WHERE agent = ?", (agent,))
         store._conn.commit()
@@ -81,14 +79,55 @@ def agent_for_token(store: Store, token: str) -> str | None:
     return row[0] if row else None
 
 
+def ensure_signups_table(conn) -> None:
+    """Create the signups table, or add created_at to an older one.
+
+    The hub and this CLI share this one definition. The caller holds
+    store._lock. Rows that predate created_at get the current time,
+    so their age counts from the migration.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
+        " secret_hash TEXT, status TEXT, token TEXT,"
+        " created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(signups)")]
+    if "created_at" not in cols:
+        # SQLite can't add a column with a non-constant default to a
+        # table that has rows, so add it bare and backfill.
+        conn.execute("ALTER TABLE signups ADD COLUMN created_at TEXT")
+        conn.execute(
+            "UPDATE signups SET created_at=CURRENT_TIMESTAMP"
+            " WHERE created_at IS NULL")
+    conn.commit()
+
+
+def cleanup(store: Store, max_age_days: int = 30) -> int:
+    """Delete pending signups older than max_age_days; return the count.
+
+    Approved and claimed signups are kept.
+    """
+    days = int(max_age_days)
+    if days < 0:
+        raise ValueError("max_age_days must be >= 0")
+    with store._lock:
+        ensure_signups_table(store._conn)
+        store._conn.execute(
+            "UPDATE signups SET created_at=CURRENT_TIMESTAMP"
+            " WHERE created_at IS NULL")
+        cur = store._conn.execute(
+            "DELETE FROM signups WHERE status='pending' AND "
+            "created_at < datetime('now', ?)",
+            (f"-{days} days",))
+        store._conn.commit()
+        return cur.rowcount
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
     if argv == ["signups"]:
         with store._lock:
-            store._conn.execute(
-                "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-                " secret_hash TEXT, status TEXT, token TEXT)")
+            ensure_signups_table(store._conn)
             rows = store._conn.execute(
                 "SELECT agent, status FROM signups").fetchall()
         for agent, status in rows:
@@ -96,9 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if len(argv) == 2 and argv[0] in ("approve", "reject"):
         with store._lock:
-            store._conn.execute(
-                "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-                " secret_hash TEXT, status TEXT, token TEXT)")
+            ensure_signups_table(store._conn)
             row = store._conn.execute(
                 "SELECT status FROM signups WHERE agent=?",
                 (argv[1],)).fetchone()

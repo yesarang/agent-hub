@@ -19,6 +19,7 @@ import hashlib
 import uuid
 import hmac
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -33,9 +34,12 @@ from .conditions import (batch_add, batch_clear, batch_due, condition_record,
                          parse_duration)
 from .normalize import normalize
 from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
+from .token_cli import cleanup as _cleanup_signups, ensure_signups_table
 from .webhook_delivery import deliver_webhook, validate_target
 from .store import (Store, mark_emitted, matches, pending_for_suffix,
                     record_github_delivery, seen_github_delivery)
+
+log = logging.getLogger(__name__)
 
 app = FastAPI(title="agent-hub", docs_url=None, redoc_url=None,
               openapi_url=None)
@@ -160,6 +164,11 @@ async def _webhook_retry_worker() -> None:
 
 @app.on_event("startup")
 async def _start_retry_worker() -> None:
+    try:
+        _cleanup_signups(store)
+    except Exception:
+        # A broken cleanup must not keep the hub from starting.
+        log.exception("stale signup cleanup failed")
     _spawn(_webhook_retry_worker())
     _spawn(_token_recheck_worker())
     _spawn(_batch_worker())
@@ -518,11 +527,9 @@ async def signup(request: Request):
         raise HTTPException(409, "agent already exists")
     secret = _secrets.token_urlsafe(24)
     with store._lock:
-        store._conn.execute(
-            "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-            " secret_hash TEXT, status TEXT, token TEXT)")
+        ensure_signups_table(store._conn)
         cur = store._conn.execute(
-            "INSERT OR IGNORE INTO signups VALUES (?, ?, 'pending', NULL)",
+            "INSERT OR IGNORE INTO signups (agent, secret_hash, status, token, created_at) VALUES (?, ?, 'pending', NULL, CURRENT_TIMESTAMP)",
             (agent, hash_token(secret)))
         store._conn.commit()
     if cur.rowcount == 0:
@@ -536,9 +543,7 @@ async def signup_status(agent: str,
     secret = x_signup_secret
     from .token_cli import hash_token
     with store._lock:
-        store._conn.execute(
-            "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-            " secret_hash TEXT, status TEXT, token TEXT)")
+        ensure_signups_table(store._conn)
         row = store._conn.execute(
             "SELECT secret_hash, status, token FROM signups WHERE agent=?",
             (agent,)).fetchone()
@@ -636,6 +641,7 @@ async def delete_me(authorization: str | None = Header(None)):
     _dynamic_subs.pop(agent, None)
     _dynamic_webhooks.pop(agent, None)
     with store._lock:
+        ensure_signups_table(store._conn)
         for table in ("dynamic_subscriptions", "dynamic_webhooks",
                       "signups"):
             store._conn.execute(

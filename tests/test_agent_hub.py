@@ -709,3 +709,114 @@ def test_signup_and_subscription_api(monkeypatch, tmp_path):
          "delivery": "immediate"}]}, headers=h)
     assert r.status_code == 200
     assert hub._effective_subs("new-agent")[0]["events"] == ["pr.comment"]
+
+
+def _old_signups_db(path):
+    """A DB with the pre-created_at signups schema and one row per status."""
+    import sqlite3
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE signups (agent TEXT PRIMARY KEY,"
+                 " secret_hash TEXT, status TEXT, token TEXT)")
+    conn.executemany("INSERT INTO signups VALUES (?, 'h', ?, NULL)", [
+        ("old-pending", "pending"), ("old-approved", "approved"),
+        ("old-claimed", "claimed")])
+    conn.commit()
+    conn.close()
+
+
+def _backdate(store, days, *agents):
+    with store._lock:
+        for agent in agents:
+            store._conn.execute(
+                "UPDATE signups SET created_at=datetime('now', ?)"
+                " WHERE agent=?", (f"-{days} days", agent))
+        store._conn.commit()
+
+
+def _signup_agents(store):
+    with store._lock:
+        return {r[0]: r[1] for r in store._conn.execute(
+            "SELECT agent, created_at FROM signups")}
+
+
+def test_cleanup_migrates_and_keeps_non_pending(tmp_path):
+    from agent_hub.token_cli import cleanup
+    db = str(tmp_path / "old.db")
+    _old_signups_db(db)
+    store = Store(db)
+    assert cleanup(store) == 0
+    rows = _signup_agents(store)
+    assert set(rows) == {"old-pending", "old-approved", "old-claimed"}
+    assert all(rows.values()), "existing rows get a created_at"
+    _backdate(store, 40, "old-pending", "old-approved", "old-claimed")
+    assert cleanup(store) == 1
+    assert set(_signup_agents(store)) == {"old-approved", "old-claimed"}
+
+
+def test_cleanup_rejects_negative_age(tmp_path):
+    import pytest
+    from agent_hub.token_cli import cleanup
+    store = Store(str(tmp_path / "neg.db"))
+    with pytest.raises(ValueError):
+        cleanup(store, -1)
+
+
+def _reload_hub(monkeypatch, db):
+    monkeypatch.setenv("AGENT_HUB_DB", db)
+    monkeypatch.setenv("AGENT_HUB_TOKENS", "{}")
+    import importlib
+    import agent_hub.hub as hub
+    importlib.reload(hub)
+    return hub
+
+
+def test_startup_on_fresh_db_then_signup(monkeypatch, tmp_path):
+    hub = _reload_hub(monkeypatch, str(tmp_path / "fresh.db"))
+    from fastapi.testclient import TestClient
+    with TestClient(hub.app) as c:
+        assert c.post("/signup", json={"agent": "a1"}).status_code == 200
+        with hub.store._lock:
+            hub.store._conn.execute(
+                "INSERT INTO signups (agent, secret_hash, status, token)"
+                " VALUES ('stale', 'h', 'pending', NULL)")
+            hub.store._conn.commit()
+        _backdate(hub.store, 40, "stale")
+        assert _signup_agents(hub.store)["a1"]
+        from agent_hub.token_cli import cleanup
+        assert cleanup(hub.store) == 1
+        assert set(_signup_agents(hub.store)) == {"a1"}
+
+
+def test_startup_migrates_existing_signups(monkeypatch, tmp_path):
+    db = str(tmp_path / "old-hub.db")
+    _old_signups_db(db)
+    hub = _reload_hub(monkeypatch, db)
+    from fastapi.testclient import TestClient
+    with TestClient(hub.app) as c:
+        assert c.post("/signup", json={"agent": "a2"}).status_code == 200
+        rows = _signup_agents(hub.store)
+        assert len(rows) == 4 and all(rows.values())
+
+
+def test_signup_migrates_table_without_startup(monkeypatch, tmp_path):
+    db = str(tmp_path / "no-startup.db")
+    _old_signups_db(db)
+    hub = _reload_hub(monkeypatch, db)
+    from fastapi.testclient import TestClient
+    c = TestClient(hub.app)  # no `with`: startup cleanup never runs
+    r = c.post("/signup", json={"agent": "a3"})
+    assert r.status_code == 200
+    assert _signup_agents(hub.store)["a3"]
+
+
+def test_startup_logs_cleanup_failure(monkeypatch, tmp_path, caplog):
+    hub = _reload_hub(monkeypatch, str(tmp_path / "boom.db"))
+
+    def boom(store):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(hub, "_cleanup_signups", boom)
+    from fastapi.testclient import TestClient
+    with caplog.at_level("ERROR", logger="agent_hub.hub"):
+        with TestClient(hub.app) as c:
+            assert c.get("/healthz").status_code == 200
+    assert "stale signup cleanup failed" in caplog.text
