@@ -506,7 +506,15 @@ async def signup(request: Request):
     if not isinstance(agent, str) or not agent.replace("-", "").isalnum():
         raise HTTPException(422, "agent name required")
     from .token_cli import is_revoked
-    if agent in SUBSCRIPTIONS or agent in TOKENS or is_revoked(store, agent):
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS agent_tokens ("
+            " agent TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+        has_token = store._conn.execute(
+            "SELECT 1 FROM agent_tokens WHERE agent=? AND token_hash<>''",
+            (agent,)).fetchone()
+    if agent in SUBSCRIPTIONS or agent in TOKENS or has_token \
+            or is_revoked(store, agent):
         raise HTTPException(409, "agent already exists")
     secret = _secrets.token_urlsafe(24)
     with store._lock:
@@ -568,8 +576,18 @@ async def put_my_subscription(request: Request,
         if _is_webhook(sub):
             try:
                 validate_target(sub["delivery"])
+                import ipaddress as _ip
+                import socket as _socket
+                from urllib.parse import urlsplit as _split
+                host = _split(sub["delivery"]["url"]).hostname or ""
+                for info in _socket.getaddrinfo(
+                        host, 443, proto=_socket.IPPROTO_TCP):
+                    if not _ip.ip_address(info[4][0]).is_global:
+                        raise ValueError("webhook host resolves private")
             except ValueError as exc:
                 raise HTTPException(422, str(exc))
+            except OSError:
+                raise HTTPException(422, "webhook host does not resolve")
     _dynamic_subs[agent] = subs
     with store._lock:
         store._conn.execute(
