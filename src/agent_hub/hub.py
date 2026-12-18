@@ -571,6 +571,8 @@ async def put_my_subscription(request: Request,
                 sub.get("events"), list) or not all(
                 isinstance(e, str) for e in sub["events"]):
             raise HTTPException(422, "each subscription needs events")
+        if "name" in sub and not isinstance(sub["name"], str):
+            raise HTTPException(422, "name must be a string")
         if "filter" in sub and not isinstance(sub["filter"], dict):
             raise HTTPException(422, "filter must be an object")
         if "condition" in sub and not isinstance(sub["condition"], dict):
