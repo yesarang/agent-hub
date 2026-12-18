@@ -40,6 +40,7 @@ from .conditions import (batch_add, batch_clear, batch_due, condition_record,
 from .normalize import normalize
 from . import delegation
 from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
+from .token_cli import revoke
 from .token_cli import cleanup as _cleanup_signups, ensure_signups_table
 from .token_cli import (ensure_agent_tokens_table, ensure_dynamic_tables,
                         token_info, valid_agent_name)
@@ -574,20 +575,60 @@ def _token_fields(agent: str) -> dict[str, Any]:
     return fields
 
 
+def _redacted(subs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """subs with every webhook secret replaced, for API responses."""
+    out = []
+    for sub in subs:
+        sub = dict(sub)
+        delivery = sub.get("delivery")
+        if isinstance(delivery, dict) and "secret" in delivery:
+            sub["delivery"] = {**delivery, "secret": "<redacted>"}
+        out.append(sub)
+    return out
+
+
+def _subscription_fields(agent: str) -> dict[str, Any]:
+    """The subscriptions that apply to agent, secrets redacted.
+
+    Dynamic subscriptions (PUT /subscriptions/me) replace the static
+    file's entries for the agent; with neither, the list is empty.
+    """
+    if agent in _dynamic_subs:
+        subs, source = _dynamic_subs[agent], "dynamic"
+    elif agent in SUBSCRIPTIONS:
+        subs, source = SUBSCRIPTIONS[agent], "static"
+    else:
+        subs, source = [], "none"
+    return {"subscriptions": _redacted(subs),
+            "subscriptions_source": source}
+
+
 @app.get("/subscriptions/me")
 async def get_my_subscription(authorization: str | None = Header(None)):
     agent = _auth_agent(authorization)
+    extra = {**_subscription_fields(agent), **_token_fields(agent)}
     target = _dynamic_webhooks.get(agent)
     if target:
         return {"agent": agent, "delivery": "webhook",
-                "url": target["url"], "source": "dynamic",
-                **_token_fields(agent)}
+                "url": target["url"], "source": "dynamic", **extra}
     for sub in SUBSCRIPTIONS.get(agent, []):
         if _is_webhook(sub):
             return {"agent": agent, "delivery": "webhook",
                     "url": sub["delivery"]["url"], "source": "static",
-                    **_token_fields(agent)}
-    return {"agent": agent, "delivery": "immediate", **_token_fields(agent)}
+                    **extra}
+    return {"agent": agent, "delivery": "immediate", **extra}
+
+
+def _name_taken(agent: str) -> bool:
+    """Whether agent already belongs to someone: a live DB token, an env
+    token, a static subscription, or a revoked name."""
+    with store._lock:
+        ensure_agent_tokens_table(store._conn)
+        has_token = store._conn.execute(
+            "SELECT 1 FROM agent_tokens WHERE agent=? AND token_hash<>''",
+            (agent,)).fetchone()
+    return bool(agent in SUBSCRIPTIONS or agent in TOKENS or has_token
+                or is_revoked(store, agent))
 
 
 @app.post("/signup")
@@ -602,14 +643,7 @@ async def signup(request: Request):
     if not valid_agent_name(agent):
         raise HTTPException(
             422, "agent name must be 1-64 ASCII letters, digits or -")
-    from .token_cli import is_revoked
-    with store._lock:
-        ensure_agent_tokens_table(store._conn)
-        has_token = store._conn.execute(
-            "SELECT 1 FROM agent_tokens WHERE agent=? AND token_hash<>''",
-            (agent,)).fetchone()
-    if agent in SUBSCRIPTIONS or agent in TOKENS or has_token \
-            or is_revoked(store, agent):
+    if _name_taken(agent):
         raise HTTPException(409, "agent already exists")
     secret = _secrets.token_urlsafe(24)
     with store._lock:
@@ -636,6 +670,10 @@ async def signup_status(agent: str,
     if not row or not hmac.compare_digest(row[0], hash_token(secret)):
         raise HTTPException(401, "invalid secret")
     if row[1] == "approved":
+        # The name may have been taken since signup (for example by
+        # `agent-hub-token issue`); claiming must not rotate that token.
+        if _name_taken(agent):
+            raise HTTPException(409, "agent already exists")
         with store._lock:
             cur = store._conn.execute(
                 "UPDATE signups SET status='claimed' WHERE agent=? "
@@ -729,22 +767,20 @@ async def delete_my_subscription(authorization: str | None = Header(None)):
 
 @app.delete("/signup/me")
 async def delete_me(authorization: str | None = Header(None)):
+    """An agent deletes itself: its subscriptions, webhook target and
+    signup go, and its token is revoked by tombstone, so an env token
+    (AGENT_HUB_TOKENS) stops working too. An issuer's children are
+    revoked with it.
+    """
     agent = _auth_agent(authorization)
-    _dynamic_subs.pop(agent, None)
-    _dynamic_webhooks.pop(agent, None)
     with store._lock:
-        ensure_signups_table(store._conn)
-        for table in ("dynamic_subscriptions", "dynamic_webhooks",
-                      "signups"):
+        ensure_dynamic_tables(store._conn)
+        for table in ("dynamic_subscriptions", "dynamic_webhooks"):
             store._conn.execute(
                 f"DELETE FROM {table} WHERE agent=?", (agent,))
-        store._conn.execute(
-            "UPDATE agent_tokens SET token_hash='', can_delegate=0"
-            " WHERE agent=?", (agent,))
-        # Deleting an issuer revokes every token it delegated.
-        store._conn.execute(
-            "UPDATE agent_tokens SET token_hash='' WHERE issuer=?", (agent,))
         store._conn.commit()
+    revoke(store, agent)
+    _forget(agent)
     return {"agent": agent, "deleted": True}
 
 
