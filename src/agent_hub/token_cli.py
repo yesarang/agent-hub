@@ -105,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
         if not row:
             print("no such signup", argv[1])
             return 1
+        if argv[0] == "approve" and row[0] != "pending":
+            print("signup not pending", argv[1], row[0])
+            return 1
         if argv[0] == "reject":
             with store._lock:
                 store._conn.execute(

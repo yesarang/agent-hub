@@ -575,6 +575,9 @@ async def put_my_subscription(request: Request,
             raise HTTPException(422, "filter must be an object")
         if "condition" in sub and not isinstance(sub["condition"], dict):
             raise HTTPException(422, "condition must be an object")
+        cond_all = sub.get("condition", {}).get("all")
+        if cond_all is not None and not isinstance(cond_all, list):
+            raise HTTPException(422, "condition.all must be a list")
         if _is_webhook(sub):
             try:
                 validate_target(sub["delivery"])
