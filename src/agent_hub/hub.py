@@ -75,6 +75,7 @@ if _subs_path and os.path.exists(_subs_path):
                     "condition.all with delivery.batch is not supported")
 
 _dynamic_webhooks: dict[str, dict[str, Any]] = {}
+_dynamic_subs: dict[str, list[dict[str, Any]]] = {}
 
 
 def _load_dynamic_webhooks() -> None:
@@ -86,13 +87,21 @@ def _load_dynamic_webhooks() -> None:
             "SELECT agent, target FROM dynamic_webhooks").fetchall()
     for agent, target in rows:
         _dynamic_webhooks[agent] = json.loads(target)
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS dynamic_subscriptions "
+            "(agent TEXT PRIMARY KEY, subs TEXT)")
+        rows = store._conn.execute(
+            "SELECT agent, subs FROM dynamic_subscriptions").fetchall()
+    for agent, subs in rows:
+        _dynamic_subs[agent] = json.loads(subs)
 
 
 _load_dynamic_webhooks()
 
 
 def _effective_subs(agent: str) -> list[dict[str, Any]]:
-    subs = SUBSCRIPTIONS.get(agent, [])
+    subs = _dynamic_subs.get(agent, SUBSCRIPTIONS.get(agent, []))
     target = _dynamic_webhooks.get(agent)
     if not target:
         return subs
@@ -189,7 +198,7 @@ def _batch_policy(sub: dict[str, Any]) -> dict[str, Any] | None:
 async def _dispatch(event: dict[str, Any]) -> None:
     """Store one event and deliver it to matching subscriptions."""
     store.append(event)
-    for agent in set(SUBSCRIPTIONS) | set(_dynamic_webhooks):
+    for agent in set(SUBSCRIPTIONS) | set(_dynamic_webhooks) | set(_dynamic_subs):
         subs = _effective_subs(agent)
         immediate: list[dict[str, Any]] = []
         for sub in subs:
@@ -486,6 +495,155 @@ async def get_my_subscription(authorization: str | None = Header(None)):
             return {"agent": agent, "delivery": "webhook",
                     "url": sub["delivery"]["url"], "source": "static"}
     return {"agent": agent, "delivery": "immediate"}
+
+
+@app.post("/signup")
+async def signup(request: Request):
+    import secrets as _secrets
+    from .token_cli import hash_token
+    body = await request.json()
+    agent = (body or {}).get("agent", "")
+    if not isinstance(agent, str) or not agent.replace("-", "").isalnum():
+        raise HTTPException(422, "agent name required")
+    from .token_cli import is_revoked
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS agent_tokens ("
+            " agent TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+        has_token = store._conn.execute(
+            "SELECT 1 FROM agent_tokens WHERE agent=? AND token_hash<>''",
+            (agent,)).fetchone()
+    if agent in SUBSCRIPTIONS or agent in TOKENS or has_token \
+            or is_revoked(store, agent):
+        raise HTTPException(409, "agent already exists")
+    secret = _secrets.token_urlsafe(24)
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
+            " secret_hash TEXT, status TEXT, token TEXT)")
+        cur = store._conn.execute(
+            "INSERT OR IGNORE INTO signups VALUES (?, ?, 'pending', NULL)",
+            (agent, hash_token(secret)))
+        store._conn.commit()
+    if cur.rowcount == 0:
+        raise HTTPException(409, "signup already exists")
+    return {"agent": agent, "status": "pending", "secret": secret}
+
+
+@app.get("/signup/{agent}")
+async def signup_status(agent: str,
+                        x_signup_secret: str = Header("")):
+    secret = x_signup_secret
+    from .token_cli import hash_token
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
+            " secret_hash TEXT, status TEXT, token TEXT)")
+        row = store._conn.execute(
+            "SELECT secret_hash, status, token FROM signups WHERE agent=?",
+            (agent,)).fetchone()
+    if not row or not hmac.compare_digest(row[0], hash_token(secret)):
+        raise HTTPException(401, "invalid secret")
+    if row[1] == "approved":
+        with store._lock:
+            cur = store._conn.execute(
+                "UPDATE signups SET status='claimed' WHERE agent=? "
+                "AND status='approved'", (agent,))
+            store._conn.commit()
+        if cur.rowcount == 1:
+            from .token_cli import issue
+            return {"agent": agent, "status": "approved",
+                    "token": issue(store, agent)}
+        return {"agent": agent, "status": "approved"}
+    return {"agent": agent, "status": row[1]}
+
+
+@app.put("/subscriptions/me")
+async def put_my_subscription(request: Request,
+                              authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    body = await request.json()
+    subs = body.get("subscriptions") if isinstance(body, dict) else None
+    if not isinstance(subs, list) or not subs:
+        raise HTTPException(422, "subscriptions list required")
+    for sub in subs:
+        if not isinstance(sub, dict) or not isinstance(
+                sub.get("events"), list) or not all(
+                isinstance(e, str) for e in sub["events"]):
+            raise HTTPException(422, "each subscription needs events")
+        if "name" in sub and not isinstance(sub["name"], str):
+            raise HTTPException(422, "name must be a string")
+        if "filter" in sub and not isinstance(sub["filter"], dict):
+            raise HTTPException(422, "filter must be an object")
+        if "condition" in sub and not isinstance(sub["condition"], dict):
+            raise HTTPException(422, "condition must be an object")
+        delivery = sub.get("delivery")
+        if isinstance(delivery, dict) and "batch" in delivery:
+            batch = delivery["batch"]
+            if not isinstance(batch, dict):
+                raise HTTPException(422, "batch must be an object")
+            for key in ("max_wait", "quiet_period"):
+                if key in batch:
+                    try:
+                        if parse_duration(batch[key]) is None:
+                            raise ValueError
+                    except Exception:
+                        raise HTTPException(422, f"invalid batch {key}")
+        cond_all = sub.get("condition", {}).get("all")
+        if cond_all is not None and not isinstance(cond_all, list):
+            raise HTTPException(422, "condition.all must be a list")
+        if _is_webhook(sub):
+            try:
+                validate_target(sub["delivery"])
+                import ipaddress as _ip
+                import socket as _socket
+                from urllib.parse import urlsplit as _split
+                host = _split(sub["delivery"]["url"]).hostname or ""
+                for info in _socket.getaddrinfo(
+                        host, 443, proto=_socket.IPPROTO_TCP):
+                    if not _ip.ip_address(info[4][0]).is_global:
+                        raise ValueError("webhook host resolves private")
+            except ValueError as exc:
+                raise HTTPException(422, str(exc))
+            except OSError:
+                raise HTTPException(422, "webhook host does not resolve")
+    _dynamic_subs[agent] = subs
+    with store._lock:
+        store._conn.execute(
+            "INSERT OR REPLACE INTO dynamic_subscriptions VALUES (?, ?)",
+            (agent, json.dumps(subs)))
+        store._conn.commit()
+    return {"agent": agent, "subscriptions": len(subs)}
+
+
+@app.delete("/subscriptions/me")
+async def delete_my_subscription(authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    _dynamic_subs.pop(agent, None)
+    _dynamic_webhooks.pop(agent, None)
+    with store._lock:
+        store._conn.execute(
+            "DELETE FROM dynamic_subscriptions WHERE agent=?", (agent,))
+        store._conn.execute(
+            "DELETE FROM dynamic_webhooks WHERE agent=?", (agent,))
+        store._conn.commit()
+    return {"agent": agent, "deleted": True}
+
+
+@app.delete("/signup/me")
+async def delete_me(authorization: str | None = Header(None)):
+    agent = _auth_agent(authorization)
+    _dynamic_subs.pop(agent, None)
+    _dynamic_webhooks.pop(agent, None)
+    with store._lock:
+        for table in ("dynamic_subscriptions", "dynamic_webhooks",
+                      "signups"):
+            store._conn.execute(
+                f"DELETE FROM {table} WHERE agent=?", (agent,))
+        store._conn.execute(
+            "UPDATE agent_tokens SET token_hash='' WHERE agent=?", (agent,))
+        store._conn.commit()
+    return {"agent": agent, "deleted": True}
 
 
 @app.get("/healthz")
