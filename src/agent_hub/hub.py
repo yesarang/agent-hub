@@ -520,7 +520,9 @@ async def signup(request: Request):
 
 
 @app.get("/signup/{agent}")
-async def signup_status(agent: str, secret: str = ""):
+async def signup_status(agent: str,
+                        x_signup_secret: str = Header("")):
+    secret = x_signup_secret
     from .token_cli import hash_token
     with store._lock:
         store._conn.execute(

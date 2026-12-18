@@ -89,7 +89,24 @@ def main(argv: list[str] | None = None) -> int:
         for agent, status in rows:
             print(agent, status)
         return 0
-    if len(argv) == 2 and argv[0] == "approve":
+    if len(argv) == 2 and argv[0] in ("approve", "reject"):
+        with store._lock:
+            store._conn.execute(
+                "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
+                " secret_hash TEXT, status TEXT, token TEXT)")
+            row = store._conn.execute(
+                "SELECT status FROM signups WHERE agent=?",
+                (argv[1],)).fetchone()
+        if not row:
+            print("no such signup", argv[1])
+            return 1
+        if argv[0] == "reject":
+            with store._lock:
+                store._conn.execute(
+                    "DELETE FROM signups WHERE agent=?", (argv[1],))
+                store._conn.commit()
+            print("rejected", argv[1])
+            return 0
         token = issue(store, argv[1])
         with store._lock:
             store._conn.execute(
