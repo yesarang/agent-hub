@@ -10,6 +10,11 @@ Env:
   AGENT_HUB_GITHUB_APP_ID / AGENT_HUB_GITHUB_APP_KEY
                             GitHub App credentials; the hub mints its own
                             installation tokens for CI reconciliation
+  AGENT_HUB_TOKEN_DEFAULT_TTL / AGENT_HUB_TOKEN_MAX_TTL
+                            Default and longest life of a delegated token
+                            (POST /tokens); default 24h and 7d
+  AGENT_HUB_SWEEP_SECONDS   How often expired/revoked delegated tokens and
+                            stale signups are cleaned up (default 300)
 """
 
 from __future__ import annotations
@@ -33,8 +38,11 @@ from .github_app import github_token
 from .conditions import (batch_add, batch_clear, batch_due, condition_record,
                          parse_duration)
 from .normalize import normalize
+from . import delegation
 from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
 from .token_cli import cleanup as _cleanup_signups, ensure_signups_table
+from .token_cli import (ensure_agent_tokens_table, ensure_dynamic_tables,
+                        token_info, valid_agent_name)
 from .webhook_delivery import deliver_webhook, validate_target
 from .store import (Store, mark_emitted, matches, pending_for_suffix,
                     record_github_delivery, seen_github_delivery)
@@ -84,17 +92,13 @@ _dynamic_subs: dict[str, list[dict[str, Any]]] = {}
 
 def _load_dynamic_webhooks() -> None:
     with store._lock:
-        store._conn.execute(
-            "CREATE TABLE IF NOT EXISTS dynamic_webhooks "
-            "(agent TEXT PRIMARY KEY, target TEXT)")
+        ensure_agent_tokens_table(store._conn)
+        ensure_dynamic_tables(store._conn)
         rows = store._conn.execute(
             "SELECT agent, target FROM dynamic_webhooks").fetchall()
     for agent, target in rows:
         _dynamic_webhooks[agent] = json.loads(target)
     with store._lock:
-        store._conn.execute(
-            "CREATE TABLE IF NOT EXISTS dynamic_subscriptions "
-            "(agent TEXT PRIMARY KEY, subs TEXT)")
         rows = store._conn.execute(
             "SELECT agent, subs FROM dynamic_subscriptions").fetchall()
     for agent, subs in rows:
@@ -150,6 +154,8 @@ async def _webhook_retry_worker() -> None:
         await asyncio.sleep(60)
         for key, event in pending_for_suffix(store, "#webhook"):
             agent = key[: -len("#webhook")]
+            if not _delivery_scope(agent)[0]:
+                continue  # expired or revoked; the sweeper drops it
             targets = [
                 sub["delivery"] for sub in _effective_subs(agent)
                 if _is_webhook(sub) and matches(sub, event)
@@ -157,21 +163,64 @@ async def _webhook_retry_worker() -> None:
             if targets:
                 await _deliver_webhooks(agent, targets, event)
         for agent, target in list(_dynamic_webhooks.items()):
+            if not _delivery_scope(agent)[0]:
+                continue
             for event in store.pending(agent):
                 if await deliver_webhook(target, event):
                     store.ack(agent, event["id"])
 
 
-@app.on_event("startup")
-async def _start_retry_worker() -> None:
+def _forget(agent: str) -> None:
+    """Drop an agent's in-memory subscriptions and live connection.
+
+    The caller has already removed (or is about to remove) its DB rows.
+    """
+    _dynamic_subs.pop(agent, None)
+    _dynamic_webhooks.pop(agent, None)
+    _connection_tokens.pop(agent, None)
+    ws = _connections.pop(agent, None)
+    if ws is not None:
+        _spawn(_close_quietly(ws))
+
+
+async def _close_quietly(ws: WebSocket) -> None:
+    try:
+        await ws.close(code=4401)
+    except Exception:
+        log.debug("closing a revoked connection failed", exc_info=True)
+
+
+def _maintain() -> None:
+    """Clean up stale signups and expired or revoked delegated tokens.
+
+    Each part is logged and skipped on failure, so one cannot block the
+    other or keep the hub from starting.
+    """
     try:
         _cleanup_signups(store)
     except Exception:
-        # A broken cleanup must not keep the hub from starting.
         log.exception("stale signup cleanup failed")
+    try:
+        for agent in delegation.sweep(store):
+            _forget(agent)
+    except Exception:
+        log.exception("delegated token sweep failed")
+
+
+async def _maintenance_worker() -> None:
+    interval = float(os.environ.get("AGENT_HUB_SWEEP_SECONDS", "300"))
+    while True:
+        await asyncio.sleep(interval)
+        _maintain()
+
+
+@app.on_event("startup")
+async def _start_retry_worker() -> None:
+    _maintain()
     _spawn(_webhook_retry_worker())
     _spawn(_token_recheck_worker())
     _spawn(_batch_worker())
+    _spawn(_maintenance_worker())
 
 
 
@@ -204,10 +253,28 @@ def _batch_policy(sub: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _delivery_scope(agent: str) -> tuple[bool, dict[str, Any] | None]:
+    """Whether agent may receive events now, and its token scope.
+
+    A delegated token that expired or was revoked receives nothing. A
+    `<issuer>/<name>` agent with no delegated token receives nothing
+    either: slash names are reserved for delegated tokens.
+    """
+    info = token_info(store, agent)
+    if info is None:
+        return "/" not in agent, None
+    if info["issuer"] and (info["revoked"] or info["expired"]):
+        return False, None
+    return True, info["scope"]
+
+
 async def _dispatch(event: dict[str, Any]) -> None:
     """Store one event and deliver it to matching subscriptions."""
     store.append(event)
     for agent in set(SUBSCRIPTIONS) | set(_dynamic_webhooks) | set(_dynamic_subs):
+        allowed, scope = _delivery_scope(agent)
+        if not allowed or not delegation.event_in_scope(scope, event):
+            continue
         subs = _effective_subs(agent)
         immediate: list[dict[str, Any]] = []
         for sub in subs:
@@ -247,7 +314,7 @@ async def _flush_batches(now: float) -> None:
     for group in batch_due(store):
         subs = [s for s in _effective_subs(group["agent"])
                 if s.get("name", "") == group["subscription"]]
-        if not subs:
+        if not subs or not _delivery_scope(group["agent"])[0]:
             batch_clear(store, group["agent"], group["subscription"],
                         group["entity"])
             continue
@@ -492,33 +559,52 @@ async def delete_my_webhook(authorization: str | None = Header(None)):
     return {"agent": agent, "delivery": "immediate"}
 
 
+def _token_fields(agent: str) -> dict[str, Any]:
+    """Scope, expiry and issuer of agent's token, for the API responses.
+
+    scope null means unscoped, expires_at null means no expiry.
+    """
+    info = token_info(store, agent) or {}
+    fields: dict[str, Any] = {"scope": info.get("scope"),
+                              "expires_at": info.get("expires_at")}
+    if info.get("issuer"):
+        fields["issuer"] = info["issuer"]
+    if info.get("can_delegate"):
+        fields["can_delegate"] = True
+    return fields
+
+
 @app.get("/subscriptions/me")
 async def get_my_subscription(authorization: str | None = Header(None)):
     agent = _auth_agent(authorization)
     target = _dynamic_webhooks.get(agent)
     if target:
         return {"agent": agent, "delivery": "webhook",
-                "url": target["url"], "source": "dynamic"}
+                "url": target["url"], "source": "dynamic",
+                **_token_fields(agent)}
     for sub in SUBSCRIPTIONS.get(agent, []):
         if _is_webhook(sub):
             return {"agent": agent, "delivery": "webhook",
-                    "url": sub["delivery"]["url"], "source": "static"}
-    return {"agent": agent, "delivery": "immediate"}
+                    "url": sub["delivery"]["url"], "source": "static",
+                    **_token_fields(agent)}
+    return {"agent": agent, "delivery": "immediate", **_token_fields(agent)}
 
 
 @app.post("/signup")
 async def signup(request: Request):
     import secrets as _secrets
     from .token_cli import hash_token
-    body = await request.json()
-    agent = (body or {}).get("agent", "")
-    if not isinstance(agent, str) or not agent.replace("-", "").isalnum():
-        raise HTTPException(422, "agent name required")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(422, "invalid JSON body")
+    agent = body.get("agent", "") if isinstance(body, dict) else ""
+    if not valid_agent_name(agent):
+        raise HTTPException(
+            422, "agent name must be 1-64 ASCII letters, digits or -")
     from .token_cli import is_revoked
     with store._lock:
-        store._conn.execute(
-            "CREATE TABLE IF NOT EXISTS agent_tokens ("
-            " agent TEXT PRIMARY KEY, token_hash TEXT NOT NULL)")
+        ensure_agent_tokens_table(store._conn)
         has_token = store._conn.execute(
             "SELECT 1 FROM agent_tokens WHERE agent=? AND token_hash<>''",
             (agent,)).fetchone()
@@ -612,6 +698,12 @@ async def put_my_subscription(request: Request,
                 raise HTTPException(422, str(exc))
             except OSError:
                 raise HTTPException(422, "webhook host does not resolve")
+    scope = (token_info(store, agent) or {}).get("scope")
+    for sub in subs:
+        if not delegation.subscription_in_scope(scope, sub):
+            raise HTTPException(
+                422, "subscription outside token scope: filter.repo (and"
+                " pr.number for a PR-scoped token) must be in scope")
     _dynamic_subs[agent] = subs
     with store._lock:
         store._conn.execute(
@@ -647,9 +739,104 @@ async def delete_me(authorization: str | None = Header(None)):
             store._conn.execute(
                 f"DELETE FROM {table} WHERE agent=?", (agent,))
         store._conn.execute(
-            "UPDATE agent_tokens SET token_hash='' WHERE agent=?", (agent,))
+            "UPDATE agent_tokens SET token_hash='', can_delegate=0"
+            " WHERE agent=?", (agent,))
+        # Deleting an issuer revokes every token it delegated.
+        store._conn.execute(
+            "UPDATE agent_tokens SET token_hash='' WHERE issuer=?", (agent,))
         store._conn.commit()
     return {"agent": agent, "deleted": True}
+
+
+def _issuer(authorization: str | None) -> tuple[str, dict[str, Any] | None]:
+    """Authenticate an agent allowed to delegate; return it and its scope."""
+    agent = _auth_agent(authorization)
+    info = token_info(store, agent)
+    if not info or not info["can_delegate"] or info["issuer"]:
+        raise HTTPException(403, "this token cannot delegate")
+    return agent, info["scope"]
+
+
+def _child_name(issuer: str, name: Any) -> str:
+    """`<issuer>/<name>`; name may already carry the issuer's prefix."""
+    if isinstance(name, str) and name.startswith(issuer + "/"):
+        name = name[len(issuer) + 1:]
+    full = f"{issuer}/{name}" if isinstance(name, str) else ""
+    if not valid_agent_name(name) or not valid_agent_name(full, child=True):
+        raise HTTPException(
+            422, "agent name must be 1-64 ASCII letters, digits or -")
+    return full
+
+
+def _ttl_seconds(value: Any) -> float:
+    default = os.environ.get("AGENT_HUB_TOKEN_DEFAULT_TTL", "24h")
+    cap = parse_duration(os.environ.get("AGENT_HUB_TOKEN_MAX_TTL", "7d"))
+    if isinstance(value, bool):
+        raise HTTPException(422, "invalid ttl")
+    try:
+        ttl = parse_duration(default if value is None else value)
+    except (TypeError, ValueError, AttributeError):
+        raise HTTPException(422, "invalid ttl")
+    if ttl is None or not ttl > 0 or ttl == float("inf"):
+        raise HTTPException(422, "ttl must be a positive duration")
+    if cap is not None and ttl > cap:
+        raise HTTPException(422, "ttl is longer than the hub allows")
+    return ttl
+
+
+@app.post("/tokens")
+async def mint_token(request: Request,
+                     authorization: str | None = Header(None)):
+    """An issuer mints a scoped, expiring token for a child agent.
+
+    Body: {"agent": "<name>", "repos": ["owner/repo"], "prs": [38],
+    "ttl": "24h"}. The token is returned once. Minting an existing
+    child again rotates its token, replaces its scope and expiry, and
+    clears its subscriptions and queued events.
+    """
+    issuer, issuer_scope = _issuer(authorization)
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(422, "invalid JSON body")
+    if not isinstance(body, dict):
+        raise HTTPException(422, "body must be an object")
+    agent = _child_name(issuer, body.get("agent"))
+    try:
+        scope = delegation.parse_scope(body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    if not delegation.within(scope, issuer_scope):
+        raise HTTPException(403, "scope is wider than the issuer's")
+    ttl = _ttl_seconds(body.get("ttl"))
+    if agent in SUBSCRIPTIONS or agent in TOKENS:
+        raise HTTPException(409, "agent already exists")
+    try:
+        token, expires_at = delegation.mint(store, issuer, agent, scope, ttl)
+    except delegation.Conflict:
+        raise HTTPException(409, "agent already exists")
+    delegation.purge_agent(store, agent)
+    _forget(agent)
+    return {"agent": agent, "token": token, "issuer": issuer,
+            "scope": scope, "expires_at": expires_at}
+
+
+@app.get("/tokens")
+async def list_tokens(authorization: str | None = Header(None)):
+    issuer, _ = _issuer(authorization)
+    return {"issuer": issuer, "tokens": delegation.children(store, issuer)}
+
+
+@app.delete("/tokens/{agent:path}")
+async def delete_token(agent: str, authorization: str | None = Header(None)):
+    issuer, _ = _issuer(authorization)
+    if not agent.startswith(issuer + "/"):
+        agent = f"{issuer}/{agent}"
+    if not delegation.revoke_child(store, issuer, agent):
+        raise HTTPException(404, "no such delegated token")
+    delegation.purge_agent(store, agent)
+    _forget(agent)
+    return {"agent": agent, "revoked": True}
 
 
 @app.get("/healthz")
@@ -686,6 +873,12 @@ async def github_webhook(
         await _dispatch(event)
         if event["type"] == "ci.completed":
             _spawn(_reconcile_ci(event))
+        if event["type"] in ("pr.merged", "pr.closed"):
+            number = (event.get("pr") or {}).get("number")
+            if event.get("repo") and isinstance(number, int):
+                # After dispatch, so the child still gets this event; the
+                # sweeper removes the revoked token and its state later.
+                delegation.close_pr(store, event["repo"], number)
     if x_github_delivery:
         record_github_delivery(store, x_github_delivery)
     return {"events": [e["type"] for e in events]}

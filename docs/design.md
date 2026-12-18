@@ -266,8 +266,65 @@ Review checklist for any state write near an effect:
 - Webhook signature (HMAC) verification is mandatory.
 - Deduplicate by GitHub delivery id from day one; GitHub redelivers.
 - Agent tokens are stored hashed and grant subscription scope only.
+  A token may also carry a repo/PR scope and an expiry (section 8.1).
 - Expose the hub through Cloudflare Tunnel + Access where possible.
 - Event payloads carry no secrets (GitHub metadata level).
+
+### 8.1 Delegated, scoped, short-lived tokens
+
+Short-lived agents (one writes a PR, another reviews it, both go away
+when it merges) get their tokens from an issuer instead of from the
+operator, so the operator approves an agent once, not every agent.
+
+- **Issuer.** The operator marks a long-lived agent as able to delegate:
+  `agent-hub-token issue <agent> --issuer [--repos owner/repo,...]`.
+  `--repos` limits the issuer's own token, and so everything it mints.
+  A plain `issue <agent>` later rotates the token and keeps both.
+- **Minting.** The issuer calls `POST /tokens` with its own token and
+  `{"agent": "<name>", "repos": ["owner/repo"], "prs": [38], "ttl": "24h"}`.
+  The hub answers with the child's name, token (returned once), scope
+  and `expires_at` (UTC). Rules:
+  - The child is named `<issuer>/<name>`. Agent names are 1-64 ASCII
+    letters, digits or `-`, and only a delegated child has a slash, so a
+    child can't collide with or pose as another agent. The hub delivers
+    nothing to a slash name that has no live delegated token.
+  - `repos` grants whole repos. `prs` narrows the token to those PRs:
+    numbers belong to the one repo in `repos`, and `"owner/repo#38"`
+    names a PR in full. The scope must be inside the issuer's scope.
+  - `ttl` defaults to `AGENT_HUB_TOKEN_DEFAULT_TTL` (24h) and may not
+    exceed `AGENT_HUB_TOKEN_MAX_TTL` (7d). Durations take s, m, h or d.
+  - Minting an existing child again rotates its token, replaces its
+    scope and expiry, and clears its subscriptions and queued events.
+  - `GET /tokens` lists the issuer's children; `DELETE /tokens/<name>`
+    revokes one and removes its subscriptions and queued events.
+- **Enforcement.** `PUT /subscriptions/me` rejects (422) a subscription
+  of a scoped token unless `filter.repo` is in scope, plus
+  `filter.pr.number` for a PR-only scope. Dispatch also checks each
+  event's repo and PR (or issue, or a CI run's PR numbers) against the
+  scope, so a too-broad filter, or the catch-all subscription a webhook
+  target gets, still can't leak events. `GET /subscriptions/me` shows
+  `scope`, `expires_at` and, for a child, `issuer`; null means unscoped
+  or no expiry.
+- **Expiry and cleanup.** Auth rejects a token past `expires_at`, and
+  dispatch skips it. When `pr.merged` or `pr.closed` arrives, that PR
+  leaves the scope of every PR-only child token (the child still gets
+  that event); a token left with no PR is revoked. A reopened PR does
+  not come back into scope. Every `AGENT_HUB_SWEEP_SECONDS` (300), and
+  at startup, the hub deletes expired or revoked child tokens together
+  with their subscriptions, webhook targets, gate and batch state and
+  deliveries, and deletes stale pending signups.
+- **Revocation.** Revoking an issuer (`agent-hub-token revoke`, or
+  `DELETE /signup/me` with its own token) revokes all its children.
+- **Unchanged.** Existing DB tokens, signup tokens and env tokens
+  (`AGENT_HUB_TOKENS`) stay unscoped and never expire, so running agents
+  are unaffected. Signup remains the path for long-lived agents without
+  an issuer.
+
+The delegation columns live on `agent_tokens` (`issuer`, `scope` JSON,
+`expires_at`, `can_delegate`). `ensure_agent_tokens_table()` in
+`token_cli.py` creates the table, or adds the columns to an older one,
+for both the hub and the CLI; `ensure_dynamic_tables()` does the same
+for the dynamic subscription and webhook tables.
 
 ## 9. Implementation steps
 
