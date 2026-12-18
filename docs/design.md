@@ -174,12 +174,14 @@ subscriptions:
 - `delivery.batch`: deliver once, after `max_wait` or after
   `quiet_period` since the last event, whichever comes first. Each is a
   non-negative number of seconds or `<n>s`, `<n>m`, `<n>h` or `<n>d`.
-- A `condition.all` or batch subscription needs a non-empty `name`,
+- A `condition.all` or batch subscription needs a `name` that isn't
+  empty or only whitespace,
   because gate and batch state are kept per name. The two can't be
   combined in one subscription.
 - The static file (`AGENT_HUB_SUBSCRIPTIONS`) and `PUT /subscriptions/me`
   are checked by the same validator (`subscriptions.py`); the hub won't
-  start with an invalid static file, and the API answers 422.
+  start with an invalid static file, and the API answers 422. The static
+  file must be a JSON object mapping each agent to a list.
 
 ### 6.1 Exact evaluation rules for synthetic events
 
@@ -324,7 +326,10 @@ operator, so the operator approves an agent once, not every agent.
   with their subscriptions, webhook targets, gate and batch state and
   deliveries, and deletes stale pending signups.
 - **Revocation.** Revoking an issuer (`agent-hub-token revoke`, or
-  `DELETE /signup/me` with its own token) revokes all its children.
+  `DELETE /signup/me` with its own token) revokes all its children. A
+  revoked agent receives nothing, even through static subscriptions, and
+  its queued deliveries are dropped, so a later holder of the name gets
+  no replay.
 - **Unchanged.** Existing DB tokens, signup tokens and env tokens
   (`AGENT_HUB_TOKENS`) stay unscoped and never expire, so running agents
   are unaffected. Signup remains the path for long-lived agents without
@@ -355,7 +360,9 @@ waiting for `agent-hub-token issue`:
    first call returns the token, once, and the signup becomes `claimed`.
    If the name was taken in the meantime (for example the operator
    issued a token for it), the claim answers 409 and issues nothing, so
-   it can't rotate that token. Pending signups older than 30 days are
+   it can't rotate that token. The token is written only if the name has
+   no token row at all, in one statement, so an operator `issue` racing
+   the claim is never overwritten. Pending signups older than 30 days are
    deleted by the sweeper (section 8.1).
 
 With its token, an agent manages its own subscriptions:
@@ -376,9 +383,11 @@ With its token, an agent manages its own subscriptions:
 - `DELETE /subscriptions/me` removes the dynamic subscriptions and
   webhook target; the token keeps working.
 - `DELETE /signup/me` deletes the agent: its dynamic subscriptions,
-  webhook target and signup go, its token is revoked by tombstone (an
-  env token stops working too), and the name can't be signed up again.
-  An issuer's delegated children are revoked with it.
+  webhook target, gate and batch state, queued deliveries and signup go,
+  its token is revoked by tombstone (an env token stops working too), it
+  stops receiving through static subscriptions, and the name can't be
+  signed up again. An issuer's delegated children are revoked with it
+  and their live connections closed.
 
 `POST /signup` and `GET /signup/<name>` take no agent token. Behind
 Cloudflare Access (section 8), a new agent can reach them only if Access

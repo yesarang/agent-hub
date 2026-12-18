@@ -123,11 +123,30 @@ def issue(store: Store, agent: str, can_delegate: bool | None = None,
     return token
 
 
+def claim_token(store: Store, agent: str) -> str | None:
+    """Issue a first token for a signed-up agent, or None if the name
+    already has a row (a live token, or a revocation tombstone).
+
+    One INSERT, so an operator `issue` that lands just before the claim
+    is never overwritten.
+    """
+    _ensure_table(store)
+    token = secrets.token_urlsafe(32)
+    with store._lock:
+        cur = store._conn.execute(
+            "INSERT INTO agent_tokens (agent, token_hash) VALUES (?, ?)"
+            " ON CONFLICT(agent) DO NOTHING", (agent, hash_token(token)))
+        store._conn.commit()
+    return token if cur.rowcount == 1 else None
+
+
 def revoke(store: Store, agent: str) -> bool:
     """Revoke by tombstone: DB state is authoritative over env tokens,
     so a revoked agent cannot fall back to AGENT_HUB_TOKENS.
 
-    Revoking an issuer also revokes every token it delegated.
+    Revoking an issuer also revokes every token it delegated. The
+    agent's queued deliveries are dropped, so a later holder of the name
+    gets no replay.
     """
     _ensure_table(store)
     with store._lock:
@@ -142,6 +161,9 @@ def revoke(store: Store, agent: str) -> bool:
         ensure_signups_table(store._conn)
         store._conn.execute(
             "DELETE FROM signups WHERE agent = ?", (agent,))
+        store._conn.execute(
+            "DELETE FROM deliveries WHERE agent IN (?, ?)",
+            (agent, f"{agent}#webhook"))
         store._conn.commit()
     return True
 

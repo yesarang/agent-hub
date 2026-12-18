@@ -43,12 +43,13 @@ from .conditions import (batch_add, batch_clear, batch_due, condition_record,
 from .normalize import normalize
 from . import delegation
 from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
-from .token_cli import revoke
+from .token_cli import claim_token, revoke
 from .token_cli import cleanup as _cleanup_signups, ensure_signups_table
 from .token_cli import (ensure_agent_tokens_table, ensure_dynamic_tables,
                         token_info, valid_agent_name)
 from .subscriptions import validate_subscription
-from .webhook_delivery import deliver_webhook, validate_target
+from .webhook_delivery import (deliver_webhook, is_public_address,
+                               validate_target)
 from .store import (Store, mark_emitted, matches, pending_for_suffix,
                     record_github_delivery, seen_github_delivery)
 
@@ -74,8 +75,19 @@ def _spawn(coro: Any) -> None:
 SUBSCRIPTIONS: dict[str, list[dict[str, Any]]] = {}
 _subs_path = os.environ.get("AGENT_HUB_SUBSCRIPTIONS")
 if _subs_path and os.path.exists(_subs_path):
-    SUBSCRIPTIONS = json.loads(open(_subs_path).read())
+    try:
+        with open(_subs_path) as _f:
+            SUBSCRIPTIONS = json.load(_f)
+    except json.JSONDecodeError as _exc:
+        raise ValueError(f"{_subs_path}: not valid JSON: {_exc}") from None
+    if not isinstance(SUBSCRIPTIONS, dict):
+        raise ValueError(
+            f"{_subs_path}: must be an object mapping agent names to"
+            " lists of subscriptions")
     for _agent, _subs in SUBSCRIPTIONS.items():
+        if not isinstance(_subs, list):
+            raise ValueError(
+                f"{_subs_path}: subscriptions for {_agent} must be a list")
         for _sub in _subs:
             try:
                 validate_subscription(_sub)
@@ -254,14 +266,15 @@ def _batch_policy(sub: dict[str, Any]) -> dict[str, Any] | None:
 def _delivery_scope(agent: str) -> tuple[bool, dict[str, Any] | None]:
     """Whether agent may receive events now, and its token scope.
 
-    A delegated token that expired or was revoked receives nothing. A
+    A revoked agent, or a delegated token that expired, receives
+    nothing, even through static subscriptions. A
     `<issuer>/<name>` agent with no delegated token receives nothing
     either: slash names are reserved for delegated tokens.
     """
     info = token_info(store, agent)
     if info is None:
         return "/" not in agent, None
-    if info["issuer"] and (info["revoked"] or info["expired"]):
+    if info["revoked"] or info["issuer"] and info["expired"]:
         return False, None
     return True, info["scope"]
 
@@ -515,7 +528,7 @@ async def _check_webhook_target(target: dict[str, Any]) -> None:
         infos = await asyncio.to_thread(
             socket.getaddrinfo, host, 443, proto=socket.IPPROTO_TCP)
         for info in infos:
-            if not ipaddress.ip_address(info[4][0]).is_global:
+            if not is_public_address(ipaddress.ip_address(info[4][0])):
                 raise ValueError("webhook host resolves to non-public address")
     except ValueError as exc:
         raise HTTPException(422, str(exc))
@@ -695,9 +708,17 @@ async def signup_status(agent: str,
                 "AND status='approved'", (agent,))
             store._conn.commit()
         if cur.rowcount == 1:
-            from .token_cli import issue
-            return {"agent": agent, "status": "approved",
-                    "token": issue(store, agent)}
+            token = claim_token(store, agent)
+            if token is None:
+                # The name got a token (or was revoked) after the check
+                # above; leave it alone and let the signup be retried.
+                with store._lock:
+                    store._conn.execute(
+                        "UPDATE signups SET status='approved' WHERE agent=?"
+                        " AND status='claimed'", (agent,))
+                    store._conn.commit()
+                raise HTTPException(409, "agent already exists")
+            return {"agent": agent, "status": "approved", "token": token}
         return {"agent": agent, "status": "approved"}
     return {"agent": agent, "status": row[1]}
 
@@ -752,20 +773,23 @@ async def delete_my_subscription(authorization: str | None = Header(None)):
 
 @app.delete("/signup/me")
 async def delete_me(authorization: str | None = Header(None)):
-    """An agent deletes itself: its subscriptions, webhook target and
-    signup go, and its token is revoked by tombstone, so an env token
-    (AGENT_HUB_TOKENS) stops working too. An issuer's children are
-    revoked with it.
+    """An agent deletes itself: its subscriptions, webhook target, gate
+    and batch state, queued deliveries and signup go, and its token is
+    revoked by tombstone, so an env token (AGENT_HUB_TOKENS) stops
+    working too. An issuer's children are revoked with it and their live
+    connections closed.
     """
     agent = _auth_agent(authorization)
     with store._lock:
-        ensure_dynamic_tables(store._conn)
-        for table in ("dynamic_subscriptions", "dynamic_webhooks"):
-            store._conn.execute(
-                f"DELETE FROM {table} WHERE agent=?", (agent,))
-        store._conn.commit()
+        ensure_agent_tokens_table(store._conn)
+        children = [r[0] for r in store._conn.execute(
+            "SELECT agent FROM agent_tokens WHERE issuer=?", (agent,))]
     revoke(store, agent)
-    _forget(agent)
+    # Subscriptions, webhook target, gate and batch state, and queued
+    # deliveries, so a later holder of the name gets no replay.
+    delegation.purge_agent(store, agent)
+    for name in [agent, *children]:
+        _forget(name)
     return {"agent": agent, "deleted": True}
 
 
