@@ -23,11 +23,14 @@ import asyncio
 import hashlib
 import uuid
 import hmac
+import ipaddress
 import json
 import logging
 import os
+import socket
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 
@@ -43,6 +46,7 @@ from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
 from .token_cli import cleanup as _cleanup_signups, ensure_signups_table
 from .token_cli import (ensure_agent_tokens_table, ensure_dynamic_tables,
                         token_info, valid_agent_name)
+from .subscriptions import validate_subscription
 from .webhook_delivery import deliver_webhook, validate_target
 from .store import (Store, mark_emitted, matches, pending_for_suffix,
                     record_github_delivery, seen_github_delivery)
@@ -72,19 +76,12 @@ if _subs_path and os.path.exists(_subs_path):
     SUBSCRIPTIONS = json.loads(open(_subs_path).read())
     for _agent, _subs in SUBSCRIPTIONS.items():
         for _sub in _subs:
-            if _is_webhook(_sub):
-                validate_target(_sub["delivery"])  # https + secret required
-            if (_sub.get("condition", {}).get("all")
-                    or isinstance(_sub.get("delivery"), dict)
-                    and isinstance(_sub["delivery"].get("batch"), dict)):
-                if not _sub.get("name"):
-                    raise ValueError(
-                        "condition/batch subscriptions require a name")
-            if _sub.get("condition", {}).get("all") and \
-                    isinstance(_sub.get("delivery"), dict) and \
-                    isinstance(_sub["delivery"].get("batch"), dict):
+            try:
+                validate_subscription(_sub)
+            except ValueError as _exc:
                 raise ValueError(
-                    "condition.all with delivery.batch is not supported")
+                    f"{_subs_path}: subscription for {_agent}: {_exc}"
+                ) from None
 
 _dynamic_webhooks: dict[str, dict[str, Any]] = {}
 _dynamic_subs: dict[str, list[dict[str, Any]]] = {}
@@ -272,31 +269,41 @@ async def _dispatch(event: dict[str, Any]) -> None:
     """Store one event and deliver it to matching subscriptions."""
     store.append(event)
     for agent in set(SUBSCRIPTIONS) | set(_dynamic_webhooks) | set(_dynamic_subs):
-        allowed, scope = _delivery_scope(agent)
-        if not allowed or not delegation.event_in_scope(scope, event):
+        # One agent's bad subscription or failed delivery must not stop
+        # delivery to the other agents or to later events.
+        try:
+            await _dispatch_to(agent, event)
+        except Exception:
+            log.exception("dispatching %s %s to %s failed",
+                          event.get("type"), event.get("id"), agent)
+
+
+async def _dispatch_to(agent: str, event: dict[str, Any]) -> None:
+    allowed, scope = _delivery_scope(agent)
+    if not allowed or not delegation.event_in_scope(scope, event):
+        return
+    subs = _effective_subs(agent)
+    immediate: list[dict[str, Any]] = []
+    for sub in subs:
+        if sub.get("condition", {}).get("all"):
+            # Gate subscriptions see every event type in condition.all
+            # (filter still applies); delivery fires when it opens.
+            probe = dict(sub, events=sub["condition"]["all"])
+            # Verdict events always reach condition subscriptions so
+            # red can close a green gate (latest verdict wins).
+            if matches(probe, event) or event["type"] in (
+                    "pr.synchronized", "pr.ci_red", "pr.ci_green"):
+                if condition_record(store, agent, sub, event):
+                    immediate.append(sub)
             continue
-        subs = _effective_subs(agent)
-        immediate: list[dict[str, Any]] = []
-        for sub in subs:
-            if sub.get("condition", {}).get("all"):
-                # Gate subscriptions see every event type in condition.all
-                # (filter still applies); delivery fires when it opens.
-                probe = dict(sub, events=sub["condition"]["all"])
-                # Verdict events always reach condition subscriptions so
-                # red can close a green gate (latest verdict wins).
-                if matches(probe, event) or event["type"] in (
-                        "pr.synchronized", "pr.ci_red", "pr.ci_green"):
-                    if condition_record(store, agent, sub, event):
-                        immediate.append(sub)
-                continue
-            if not matches(sub, event):
-                continue
-            if _batch_policy(sub):
-                batch_add(store, agent, sub, event)
-            else:
-                immediate.append(sub)
-        if immediate:
-            await _deliver(agent, immediate, event)
+        if not matches(sub, event):
+            continue
+        if _batch_policy(sub):
+            batch_add(store, agent, sub, event)
+        else:
+            immediate.append(sub)
+    if immediate:
+        await _deliver(agent, immediate, event)
 
 
 async def _batch_worker() -> None:
@@ -307,7 +314,7 @@ async def _batch_worker() -> None:
         try:
             await _flush_batches(_time.time())
         except Exception:
-            continue
+            log.exception("batch flush failed")
 
 
 async def _flush_batches(now: float) -> None:
@@ -495,6 +502,26 @@ async def _token_recheck_worker() -> None:
                         pass
 
 
+async def _check_webhook_target(target: dict[str, Any]) -> None:
+    """Validate a webhook target and that its host resolves only to
+    public addresses; raise HTTPException(422) if not.
+
+    The DNS lookup runs in a worker thread, off the event loop.
+    """
+    try:
+        validate_target(target)
+        host = urlsplit(target["url"]).hostname or ""
+        infos = await asyncio.to_thread(
+            socket.getaddrinfo, host, 443, proto=socket.IPPROTO_TCP)
+        for info in infos:
+            if not ipaddress.ip_address(info[4][0]).is_global:
+                raise ValueError("webhook host resolves to non-public address")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    except OSError:
+        raise HTTPException(422, "webhook host does not resolve")
+
+
 def _auth_agent(authorization: str | None) -> str:
     token = (authorization or "").removeprefix("Bearer ").strip()
     agent = _agent_for_token(token)
@@ -518,19 +545,7 @@ async def put_my_webhook(request: Request,
               "secret": body.get("secret", "")}
     if body.get("auth"):
         target["auth"] = body["auth"]
-    try:
-        validate_target(target)
-        import ipaddress as _ip
-        import socket as _socket
-        from urllib.parse import urlsplit as _split
-        host = _split(target["url"]).hostname or ""
-        for info in _socket.getaddrinfo(host, 443, proto=_socket.IPPROTO_TCP):
-            if not _ip.ip_address(info[4][0]).is_global:
-                raise ValueError("webhook host resolves to non-public address")
-    except ValueError as exc:
-        raise HTTPException(422, str(exc))
-    except OSError:
-        raise HTTPException(422, "webhook host does not resolve")
+    await _check_webhook_target(target)
     _dynamic_webhooks[agent] = target
     with store._lock:
         store._conn.execute(
@@ -653,51 +668,21 @@ async def signup_status(agent: str,
 async def put_my_subscription(request: Request,
                               authorization: str | None = Header(None)):
     agent = _auth_agent(authorization)
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(422, "invalid JSON body")
     subs = body.get("subscriptions") if isinstance(body, dict) else None
     if not isinstance(subs, list) or not subs:
         raise HTTPException(422, "subscriptions list required")
     for sub in subs:
-        if not isinstance(sub, dict) or not isinstance(
-                sub.get("events"), list) or not all(
-                isinstance(e, str) for e in sub["events"]):
-            raise HTTPException(422, "each subscription needs events")
-        if "name" in sub and not isinstance(sub["name"], str):
-            raise HTTPException(422, "name must be a string")
-        if "filter" in sub and not isinstance(sub["filter"], dict):
-            raise HTTPException(422, "filter must be an object")
-        if "condition" in sub and not isinstance(sub["condition"], dict):
-            raise HTTPException(422, "condition must be an object")
-        delivery = sub.get("delivery")
-        if isinstance(delivery, dict) and "batch" in delivery:
-            batch = delivery["batch"]
-            if not isinstance(batch, dict):
-                raise HTTPException(422, "batch must be an object")
-            for key in ("max_wait", "quiet_period"):
-                if key in batch:
-                    try:
-                        if parse_duration(batch[key]) is None:
-                            raise ValueError
-                    except Exception:
-                        raise HTTPException(422, f"invalid batch {key}")
-        cond_all = sub.get("condition", {}).get("all")
-        if cond_all is not None and not isinstance(cond_all, list):
-            raise HTTPException(422, "condition.all must be a list")
+        try:
+            validate_subscription(sub)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
+    for sub in subs:
         if _is_webhook(sub):
-            try:
-                validate_target(sub["delivery"])
-                import ipaddress as _ip
-                import socket as _socket
-                from urllib.parse import urlsplit as _split
-                host = _split(sub["delivery"]["url"]).hostname or ""
-                for info in _socket.getaddrinfo(
-                        host, 443, proto=_socket.IPPROTO_TCP):
-                    if not _ip.ip_address(info[4][0]).is_global:
-                        raise ValueError("webhook host resolves private")
-            except ValueError as exc:
-                raise HTTPException(422, str(exc))
-            except OSError:
-                raise HTTPException(422, "webhook host does not resolve")
+            await _check_webhook_target(sub["delivery"])
     scope = (token_info(store, agent) or {}).get("scope")
     for sub in subs:
         if not delegation.subscription_in_scope(scope, sub):
