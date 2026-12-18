@@ -16,13 +16,16 @@ git pull
 .venv/bin/pip install .
 ```
 
-Then restart the hub however you run it. The README's quick start runs it
-like this:
+Then restart the hub process however you run it, keeping its existing
+environment. Don't retype the start command from memory: a hub started
+without its usual variables loses things silently, for example
+`AGENT_HUB_TOKENS` (env-token agents stop authenticating),
+`AGENT_HUB_WEBHOOK_SECRET`, or the GitHub App or token settings
+(`AGENT_HUB_GITHUB_*`). For reference, the README's quick start is:
 
 ```sh
-AGENT_HUB_DB=/path/to/agent-hub.db \
-AGENT_HUB_SUBSCRIPTIONS=/path/to/subscriptions.json \
-  .venv/bin/uvicorn agent_hub.hub:app --port 8900
+AGENT_HUB_TOKENS='{"sunny": "secret"}' AGENT_HUB_SUBSCRIPTIONS=subscriptions.json \
+  uvicorn agent_hub.hub:app --port 8900
 ```
 
 New tables are created at startup; no migration step is needed. Optional
@@ -39,10 +42,14 @@ The hub refuses to start when the static subscription file is not valid
 startup, against a throwaway database so the real one is not touched:
 
 ```sh
-AGENT_HUB_DB=/tmp/agent-hub-check.db \
-AGENT_HUB_SUBSCRIPTIONS=/path/to/subscriptions.json \
+SUBS=/path/to/subscriptions.json
+test -f "$SUBS" && \
+AGENT_HUB_DB=/tmp/agent-hub-check.db AGENT_HUB_SUBSCRIPTIONS="$SUBS" \
   .venv/bin/python -c "import agent_hub.hub" && echo OK
 ```
+
+The `test -f` matters: the hub ignores a subscription path that doesn't
+exist, so without it a mistyped path would print OK.
 
 On a problem it prints the file, the agent and what is wrong, for example:
 
