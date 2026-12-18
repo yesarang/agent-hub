@@ -303,3 +303,35 @@ def test_issuer_self_delete_closes_children_connections(monkeypatch,
     assert "lead/w1" not in hub._connections
     assert "lead/w1" not in hub._connection_tokens
     assert c.get("/subscriptions/me", headers=_auth(child)).status_code == 401
+
+
+def test_cli_revoke_purges_agent_and_children_state(monkeypatch, tmp_path):
+    import asyncio
+    hub, c = _hub(monkeypatch, tmp_path)
+    lead = issue(hub.store, "lead", can_delegate=True)
+    child = c.post("/tokens", json={"agent": "w1", "repos": ["o/r"]},
+                   headers=_auth(lead)).json()["token"]
+    sub = {"subscriptions": [{"name": "b", "events": ["pr.comment"],
+                              "filter": {"repo": "o/r", "pr.number": 1},
+                              "delivery": {"batch": {"max_wait": "1h"}}}]}
+    for tok in (lead, child):
+        assert c.put("/subscriptions/me", json=sub,
+                     headers=_auth(tok)).status_code == 200
+    asyncio.run(hub._dispatch({"id": "c1", "type": "pr.comment",
+                               "repo": "o/r", "pr": {"number": 1},
+                               "payload": {"raw": {}}}))
+
+    def rows(table):
+        with hub.store._lock:
+            return hub.store._conn.execute(
+                f"SELECT count(*) FROM {table} WHERE agent IN"
+                " ('lead', 'lead/w1')").fetchone()[0]
+
+    assert rows("dynamic_subscriptions") == 2
+    assert rows("batch_queue") == 2
+    assert main(["revoke", "lead"]) == 0
+    assert rows("dynamic_subscriptions") == 0
+    assert rows("batch_queue") == 0
+    # A new holder of the name starts clean: no old batch gets flushed to it.
+    issue(hub.store, "lead")
+    assert hub.store.pending("lead") == []
