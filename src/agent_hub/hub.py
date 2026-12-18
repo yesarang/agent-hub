@@ -525,7 +525,7 @@ async def signup(request: Request):
     with store._lock:
         store._conn.execute(
             "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-            " secret_hash TEXT, status TEXT, token TEXT)")
+            " secret_hash TEXT, status TEXT, token TEXT, created_at TEXT)")
         cur = store._conn.execute(
             "INSERT OR IGNORE INTO signups (agent, secret_hash, status, token, created_at) VALUES (?, ?, 'pending', NULL, CURRENT_TIMESTAMP)",
             (agent, hash_token(secret)))
@@ -543,7 +543,7 @@ async def signup_status(agent: str,
     with store._lock:
         store._conn.execute(
             "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-            " secret_hash TEXT, status TEXT, token TEXT)")
+            " secret_hash TEXT, status TEXT, token TEXT, created_at TEXT)")
         row = store._conn.execute(
             "SELECT secret_hash, status, token FROM signups WHERE agent=?",
             (agent,)).fetchone()
