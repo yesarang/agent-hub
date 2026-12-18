@@ -101,18 +101,26 @@ _dynamic_subs: dict[str, list[dict[str, Any]]] = {}
 
 
 def _load_dynamic_webhooks() -> None:
+    """Load dynamic subscriptions and webhook targets from the database.
+
+    The database is authoritative: `agent-hub-token revoke` runs in its
+    own process and deletes an agent's rows, so entries whose rows are
+    gone are dropped here. The hub reloads before every dispatch, batch
+    flush and GET /subscriptions/me, and on each token recheck. Request
+    handlers change memory and rows with no await in between, so a reload
+    on the event loop never sees one without the other.
+    """
     with store._lock:
         ensure_agent_tokens_table(store._conn)
         ensure_dynamic_tables(store._conn)
-        rows = store._conn.execute(
+        hooks = store._conn.execute(
             "SELECT agent, target FROM dynamic_webhooks").fetchall()
-    for agent, target in rows:
-        _dynamic_webhooks[agent] = json.loads(target)
-    with store._lock:
-        rows = store._conn.execute(
+        subs = store._conn.execute(
             "SELECT agent, subs FROM dynamic_subscriptions").fetchall()
-    for agent, subs in rows:
-        _dynamic_subs[agent] = json.loads(subs)
+    _dynamic_webhooks.clear()
+    _dynamic_webhooks.update((a, json.loads(t)) for a, t in hooks)
+    _dynamic_subs.clear()
+    _dynamic_subs.update((a, json.loads(x)) for a, x in subs)
 
 
 _load_dynamic_webhooks()
@@ -282,6 +290,7 @@ def _delivery_scope(agent: str) -> tuple[bool, dict[str, Any] | None]:
 async def _dispatch(event: dict[str, Any]) -> None:
     """Store one event and deliver it to matching subscriptions."""
     store.append(event)
+    _load_dynamic_webhooks()
     for agent in set(SUBSCRIPTIONS) | set(_dynamic_webhooks) | set(_dynamic_subs):
         # One agent's bad subscription or failed delivery must not stop
         # delivery to the other agents or to later events.
@@ -332,6 +341,7 @@ async def _batch_worker() -> None:
 
 
 async def _flush_batches(now: float) -> None:
+    _load_dynamic_webhooks()
     for group in batch_due(store):
         subs = [s for s in _effective_subs(group["agent"])
                 if s.get("name", "") == group["subscription"]]
@@ -502,9 +512,14 @@ async def _verify_review_request(event: dict[str, Any]) -> None:
 
 
 async def _token_recheck_worker() -> None:
-    """Drop live connections whose token was revoked/rotated."""
+    """Drop live connections whose token was revoked/rotated, and
+    dynamic subscriptions whose rows a CLI revoke deleted."""
     while True:
         await asyncio.sleep(30)
+        try:
+            _load_dynamic_webhooks()
+        except Exception:
+            log.exception("reloading dynamic subscriptions failed")
         for agent, token in list(_connection_tokens.items()):
             if _agent_for_token(token) != agent:
                 ws = _connections.pop(agent, None)
@@ -634,6 +649,7 @@ def _subscription_fields(agent: str) -> dict[str, Any]:
 @app.get("/subscriptions/me")
 async def get_my_subscription(authorization: str | None = Header(None)):
     agent = _auth_agent(authorization)
+    _load_dynamic_webhooks()
     extra = {**_subscription_fields(agent), **_token_fields(agent)}
     target = _dynamic_webhooks.get(agent)
     if target:

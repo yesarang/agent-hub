@@ -330,9 +330,13 @@ operator, so the operator approves an agent once, not every agent.
   revoked agent receives nothing, even through static subscriptions.
   Both paths delete the agent's and its children's subscriptions,
   webhook targets, gate and batch state and queued deliveries, so a
-  later holder of a name gets no replay. `DELETE /signup/me` closes live
-  connections right away; a CLI revoke runs outside the hub, so the
-  hub's token recheck closes them within 30 seconds.
+  later holder of a name gets no replay. The hub treats the database as
+  the source of truth for dynamic subscriptions and webhook targets and
+  reloads them before each dispatch, batch flush and
+  `GET /subscriptions/me`, so state a CLI revoke deleted is never used
+  again. `DELETE /signup/me` closes live connections right away; a CLI
+  revoke runs outside the hub, so the hub's token recheck closes them
+  within 30 seconds.
 - **Unchanged.** Existing DB tokens, signup tokens and env tokens
   (`AGENT_HUB_TOKENS`) stay unscoped and never expire, so running agents
   are unaffected. Signup remains the path for long-lived agents without

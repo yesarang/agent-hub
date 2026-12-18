@@ -335,3 +335,36 @@ def test_cli_revoke_purges_agent_and_children_state(monkeypatch, tmp_path):
     # A new holder of the name starts clean: no old batch gets flushed to it.
     issue(hub.store, "lead")
     assert hub.store.pending("lead") == []
+
+
+def test_cli_revoke_then_reissue_on_a_running_hub(monkeypatch, tmp_path):
+    """A CLI revoke only touches the database; the running hub must not
+    keep serving the old in-memory subscriptions or webhook target."""
+    import asyncio
+    hub, c = _hub(monkeypatch, tmp_path)
+    old = issue(hub.store, "lead")
+    assert c.put("/subscriptions/me", json={"subscriptions": [
+        {"events": ["pr.comment"]}]}, headers=_auth(old)).status_code == 200
+    with hub.store._lock:
+        hub.store._conn.execute(
+            "INSERT INTO dynamic_webhooks VALUES (?, ?)",
+            ("lead", json.dumps({"kind": "webhook",
+                                 "url": "https://example.com/h",
+                                 "secret": "s"})))
+        hub.store._conn.commit()
+    hub._load_dynamic_webhooks()
+    assert "lead" in hub._dynamic_subs and "lead" in hub._dynamic_webhooks
+
+    assert main(["revoke", "lead"]) == 0   # what the CLI process does
+    new = issue(hub.store, "lead")
+    got = c.get("/subscriptions/me", headers=_auth(new)).json()
+    assert got["subscriptions_source"] == "none"
+    assert got["subscriptions"] == []
+    assert got.get("delivery") != "webhook"
+    asyncio.run(hub._dispatch({"id": "c2", "type": "pr.comment",
+                               "repo": "o/r", "pr": {"number": 1},
+                               "payload": {"raw": {}}}))
+    assert hub.store.pending("lead") == []
+    assert hub.store.pending("lead#webhook") == []
+    assert "lead" not in hub._dynamic_subs
+    assert "lead" not in hub._dynamic_webhooks
