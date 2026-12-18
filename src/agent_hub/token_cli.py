@@ -155,8 +155,7 @@ def cleanup(store, max_age_days=30):
             "PRAGMA table_info(signups)")]
         if "created_at" not in cols:
             store._conn.execute(
-                "ALTER TABLE signups ADD COLUMN created_at TEXT"
-                " DEFAULT CURRENT_TIMESTAMP")
+                "ALTER TABLE signups ADD COLUMN created_at TEXT")
         cur = store._conn.execute(
             "DELETE FROM signups WHERE status='pending' AND "
             "created_at < datetime('now', ?)",

@@ -161,7 +161,10 @@ async def _webhook_retry_worker() -> None:
 @app.on_event("startup")
 async def _start_retry_worker() -> None:
     from .token_cli import cleanup
-    cleanup(store)
+    try:
+        cleanup(store)
+    except Exception:
+        pass
     _spawn(_webhook_retry_worker())
     _spawn(_token_recheck_worker())
     _spawn(_batch_worker())
