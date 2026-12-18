@@ -6,7 +6,7 @@ to stdin. Each event becomes one signal line such as:
 
     agent-hub: pr.ci_red yesarang/taxy#42 https://github.com/yesarang/taxy/pull/42
 
-and a headless `claude -p`, whose only allowed tool is SendMessage, sends
+and a headless `claude -p --model haiku`, whose only allowed tool is SendMessage, sends
 the lines to the main channel's current session (read from a file that the
 main channel rewrites whenever its session is replaced).
 
@@ -282,9 +282,10 @@ def build_claude_command(claude: str, session_id: str, message: str) -> list[str
         "If SendMessage is not available, say so and stop. Then print the tool's exact result.\n"
         f"<<<\n{message}\n>>>"
     )
+    # --model haiku keeps each relay cheap: the run only forwards one line.
     # --tools makes SendMessage the only tool the run has at all;
     # --allowedTools lets it run without a permission prompt.
-    return [claude, "-p", "--tools", "SendMessage",
+    return [claude, "-p", "--model", "haiku", "--tools", "SendMessage",
             "--allowedTools", "SendMessage", "--", prompt]
 
 

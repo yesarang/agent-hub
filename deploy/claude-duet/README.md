@@ -3,8 +3,9 @@
 Wakes a Claude Duet main channel when agent-hub delivers an event for it.
 The main channel is a cloud session that the daemon cannot reach directly,
 so `wake_claude_duet.py` (the daemon's `command` adapter) runs one headless
-`claude -p` on the Mac whose only allowed tool is SendMessage, and sends the
-main channel a one-line signal:
+`claude -p --model haiku` on the Mac whose only allowed tool is SendMessage,
+and sends the main channel a one-line signal. Haiku is enough to relay one
+line and uses less plan usage per event than the default model:
 
     agent-hub: pr.ci_red yesarang/taxy#42 https://github.com/yesarang/taxy/pull/42
 

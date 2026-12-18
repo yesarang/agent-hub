@@ -92,9 +92,10 @@ def test_read_session_id():
 
 def test_claude_command_allows_only_sendmessage():
     command = wake.build_claude_command("/bin/claude", SESSION, "agent-hub: x a/b")
-    assert command[:7] == ["/bin/claude", "-p", "--tools", "SendMessage",
+    assert command[:9] == ["/bin/claude", "-p", "--model", "haiku",
+                           "--tools", "SendMessage",
                            "--allowedTools", "SendMessage", "--"]
-    assert SESSION in command[7] and "<<<\nagent-hub: x a/b\n>>>" in command[7]
+    assert SESSION in command[9] and "<<<\nagent-hub: x a/b\n>>>" in command[9]
 
 
 class Env:
