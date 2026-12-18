@@ -505,6 +505,9 @@ async def signup(request: Request):
     agent = (body or {}).get("agent", "")
     if not isinstance(agent, str) or not agent.replace("-", "").isalnum():
         raise HTTPException(422, "agent name required")
+    from .token_cli import is_revoked
+    if agent in SUBSCRIPTIONS or is_revoked(store, agent):
+        raise HTTPException(409, "agent already exists")
     secret = _secrets.token_urlsafe(24)
     with store._lock:
         store._conn.execute(
@@ -551,8 +554,12 @@ async def put_my_subscription(request: Request,
     if not isinstance(subs, list) or not subs:
         raise HTTPException(422, "subscriptions list required")
     for sub in subs:
-        if not isinstance(sub.get("events"), list):
+        if not isinstance(sub, dict) or not isinstance(
+                sub.get("events"), list) or not all(
+                isinstance(e, str) for e in sub["events"]):
             raise HTTPException(422, "each subscription needs events")
+        if "filter" in sub and not isinstance(sub["filter"], dict):
+            raise HTTPException(422, "filter must be an object")
         if _is_webhook(sub):
             try:
                 validate_target(sub["delivery"])
