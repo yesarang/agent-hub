@@ -8,7 +8,7 @@ inside the issuer's own scope, and expires.
 A scope is stored as JSON: {"repos": ["owner/repo"], "prs": ["owner/repo#38"]}.
 An event is in scope when its repo is one of `repos`, or its repo and
 PR (or issue) number are one of `prs`. A NULL scope means unscoped,
-which is what every operator, signup and env token has unless the
+which is what every operator and env token has unless the
 operator gives an issuer `--repos`.
 """
 
@@ -285,7 +285,7 @@ def purge_agent(store: Store, agent: str) -> None:
 def sweep(store: Store) -> list[str]:
     """Remove expired or revoked delegated tokens and all their state.
 
-    Returns the agents removed. Operator, signup and env tokens are
+    Returns the agents removed. Operator and env tokens are
     never swept: their revocation tombstones must stay.
     """
     with store._lock:

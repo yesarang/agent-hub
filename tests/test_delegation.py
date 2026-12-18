@@ -349,18 +349,14 @@ def test_merge_and_close_invalidate_pr_tokens(monkeypatch, tmp_path):
     assert token_info(hub.store, "lead/whole")["revoked"] is False
 
 
-def test_maintenance_runs_both_cleanups_and_logs_failures(
-        monkeypatch, tmp_path, caplog):
+def test_maintenance_logs_sweep_failures(monkeypatch, tmp_path, caplog):
     hub, c = _hub(monkeypatch, tmp_path)
-    calls = []
-    monkeypatch.setattr(hub, "_cleanup_signups", lambda s: calls.append("s"))
 
     def boom(store):
         raise RuntimeError("boom")
     monkeypatch.setattr(hub.delegation, "sweep", boom)
     with caplog.at_level("ERROR", logger="agent_hub.hub"):
         hub._maintain()
-    assert calls == ["s"]
     assert "delegated token sweep failed" in caplog.text
 
 
@@ -410,18 +406,18 @@ def test_revoking_issuer_revokes_children(monkeypatch, tmp_path):
     assert _mint(c, lead2, repos=["o/r"]).status_code == 403
 
 
-def test_issuer_self_delete_revokes_children(monkeypatch, tmp_path):
+def test_issuer_revoke_revokes_children(monkeypatch, tmp_path):
     hub, c = _hub(monkeypatch, tmp_path)
     lead = _lead(hub)
     tok = _mint(c, lead, repos=["o/r"]).json()["token"]
-    assert c.delete("/signup/me", headers=_auth(lead)).status_code == 200
+    assert main(["revoke", "lead"]) == 0
     assert c.get("/subscriptions/me", headers=_auth(tok)).status_code == 401
     hub._maintain()
     assert token_info(hub.store, "lead/w1") is None
     assert token_info(hub.store, "lead")["revoked"] is True
 
 
-# --- CLI and signup names ------------------------------------------------------
+# --- CLI and names --------------------------------------------------------------
 
 def test_cli_issuer_flags(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("AGENT_HUB_DB", str(tmp_path / "cli.db"))
@@ -442,15 +438,6 @@ def test_cli_issuer_flags(monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "lead (issuer)"
     assert out[1].startswith("lead/w1 (delegated by lead, expires ")
-
-
-def test_signup_name_rules(monkeypatch, tmp_path):
-    hub, c = _hub(monkeypatch, tmp_path)
-    for name in ("a/b", "ｓunny", "x" * 65, ""):
-        assert c.post("/signup", json={"agent": name}).status_code == 422
-    assert c.post("/signup", content=b"{").status_code == 422
-    assert c.post("/signup", json=["a"]).status_code == 422
-    assert c.post("/signup", json={"agent": "ok-1"}).status_code == 200
 
 
 def test_closed_pr_queued_events_are_pruned(monkeypatch, tmp_path):

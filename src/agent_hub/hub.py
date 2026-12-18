@@ -13,8 +13,8 @@ Env:
   AGENT_HUB_TOKEN_DEFAULT_TTL / AGENT_HUB_TOKEN_MAX_TTL
                             Default and longest life of a delegated token
                             (POST /tokens); default 24h and 7d
-  AGENT_HUB_SWEEP_SECONDS   How often expired/revoked delegated tokens and
-                            stale signups are cleaned up (default 300)
+  AGENT_HUB_SWEEP_SECONDS   How often expired/revoked delegated tokens are
+                            cleaned up (default 300)
 """
 
 from __future__ import annotations
@@ -43,8 +43,6 @@ from .conditions import (batch_add, batch_clear, batch_due, condition_record,
 from .normalize import normalize
 from . import delegation
 from .token_cli import agent_for_token as _db_agent_for_token, is_revoked
-from .token_cli import claim_token, revoke
-from .token_cli import cleanup as _cleanup_signups, ensure_signups_table
 from .token_cli import (ensure_agent_tokens_table, ensure_dynamic_tables,
                         token_info, valid_agent_name)
 from .subscriptions import validate_subscription
@@ -209,15 +207,11 @@ async def _close_quietly(ws: WebSocket) -> None:
 
 
 def _maintain() -> None:
-    """Clean up stale signups and expired or revoked delegated tokens.
+    """Clean up expired or revoked delegated tokens.
 
-    Each part is logged and skipped on failure, so one cannot block the
-    other or keep the hub from starting.
+    A failure is logged and skipped, so it can't keep the hub from
+    starting.
     """
-    try:
-        _cleanup_signups(store)
-    except Exception:
-        log.exception("stale signup cleanup failed")
     try:
         for agent in delegation.sweep(store):
             _forget(agent)
@@ -663,82 +657,6 @@ async def get_my_subscription(authorization: str | None = Header(None)):
     return {"agent": agent, "delivery": "immediate", **extra}
 
 
-def _name_taken(agent: str) -> bool:
-    """Whether agent already belongs to someone: a live DB token, an env
-    token, a static subscription, or a revoked name."""
-    with store._lock:
-        ensure_agent_tokens_table(store._conn)
-        has_token = store._conn.execute(
-            "SELECT 1 FROM agent_tokens WHERE agent=? AND token_hash<>''",
-            (agent,)).fetchone()
-    return bool(agent in SUBSCRIPTIONS or agent in TOKENS or has_token
-                or is_revoked(store, agent))
-
-
-@app.post("/signup")
-async def signup(request: Request):
-    import secrets as _secrets
-    from .token_cli import hash_token
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(422, "invalid JSON body")
-    agent = body.get("agent", "") if isinstance(body, dict) else ""
-    if not valid_agent_name(agent):
-        raise HTTPException(
-            422, "agent name must be 1-64 ASCII letters, digits or -")
-    if _name_taken(agent):
-        raise HTTPException(409, "agent already exists")
-    secret = _secrets.token_urlsafe(24)
-    with store._lock:
-        ensure_signups_table(store._conn)
-        cur = store._conn.execute(
-            "INSERT OR IGNORE INTO signups (agent, secret_hash, status, token, created_at) VALUES (?, ?, 'pending', NULL, CURRENT_TIMESTAMP)",
-            (agent, hash_token(secret)))
-        store._conn.commit()
-    if cur.rowcount == 0:
-        raise HTTPException(409, "signup already exists")
-    return {"agent": agent, "status": "pending", "secret": secret}
-
-
-@app.get("/signup/{agent}")
-async def signup_status(agent: str,
-                        x_signup_secret: str = Header("")):
-    secret = x_signup_secret
-    from .token_cli import hash_token
-    with store._lock:
-        ensure_signups_table(store._conn)
-        row = store._conn.execute(
-            "SELECT secret_hash, status, token FROM signups WHERE agent=?",
-            (agent,)).fetchone()
-    if not row or not hmac.compare_digest(row[0], hash_token(secret)):
-        raise HTTPException(401, "invalid secret")
-    if row[1] == "approved":
-        # The name may have been taken since signup (for example by
-        # `agent-hub-token issue`); claiming must not rotate that token.
-        if _name_taken(agent):
-            raise HTTPException(409, "agent already exists")
-        with store._lock:
-            cur = store._conn.execute(
-                "UPDATE signups SET status='claimed' WHERE agent=? "
-                "AND status='approved'", (agent,))
-            store._conn.commit()
-        if cur.rowcount == 1:
-            token = claim_token(store, agent)
-            if token is None:
-                # The name got a token (or was revoked) after the check
-                # above; leave it alone and let the signup be retried.
-                with store._lock:
-                    store._conn.execute(
-                        "UPDATE signups SET status='approved' WHERE agent=?"
-                        " AND status='claimed'", (agent,))
-                    store._conn.commit()
-                raise HTTPException(409, "agent already exists")
-            return {"agent": agent, "status": "approved", "token": token}
-        return {"agent": agent, "status": "approved"}
-    return {"agent": agent, "status": row[1]}
-
-
 @app.put("/subscriptions/me")
 async def put_my_subscription(request: Request,
                               authorization: str | None = Header(None)):
@@ -784,27 +702,6 @@ async def delete_my_subscription(authorization: str | None = Header(None)):
         store._conn.execute(
             "DELETE FROM dynamic_webhooks WHERE agent=?", (agent,))
         store._conn.commit()
-    return {"agent": agent, "deleted": True}
-
-
-@app.delete("/signup/me")
-async def delete_me(authorization: str | None = Header(None)):
-    """An agent deletes itself: its subscriptions, webhook target, gate
-    and batch state, queued deliveries and signup go, and its token is
-    revoked by tombstone, so an env token (AGENT_HUB_TOKENS) stops
-    working too. An issuer's children are revoked with it and their live
-    connections closed.
-    """
-    agent = _auth_agent(authorization)
-    with store._lock:
-        ensure_agent_tokens_table(store._conn)
-        children = [r[0] for r in store._conn.execute(
-            "SELECT agent FROM agent_tokens WHERE issuer=?", (agent,))]
-    # revoke() also deletes the agent's and its children's subscriptions,
-    # webhook targets, gate and batch state and queued deliveries.
-    revoke(store, agent)
-    for name in [agent, *children]:
-        _forget(name)
     return {"agent": agent, "deleted": True}
 
 

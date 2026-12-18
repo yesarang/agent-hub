@@ -1,23 +1,24 @@
-"""Agent token issue/revoke CLI.
+"""Agent token CLI.
 
 Usage:
   agent-hub-token issue <agent> [--issuer] [--repos owner/repo,...]
                                    # prints the token once
+  agent-hub-token grant <agent> [--repos owner/repo,...]
+                                   # let an agent delegate; token unchanged
   agent-hub-token revoke <agent>   # an issuer's delegated tokens too
   agent-hub-token list
-  agent-hub-token signups
-  agent-hub-token approve <agent>
-  agent-hub-token reject <agent>
 
---issuer lets the agent mint scoped, expiring tokens for child agents
-named <agent>/<name> with POST /tokens (see docs/design.md). --repos
-limits the token, and so everything it delegates, to those repos.
-Rotating a token with plain `issue` keeps its --issuer and --repos.
+`grant` lets an agent that already has a DB token mint scoped, expiring
+tokens for child agents named <agent>/<name> with POST /tokens (see
+docs/design.md), without changing its token. `issue --issuer` does the
+same while issuing or rotating the token. --repos limits the token, and
+so everything it delegates, to those repos. Rotating a token with plain
+`issue` keeps its delegation and --repos.
 
 Tokens are stored hashed (SHA-256) in the hub SQLite DB
 (AGENT_HUB_DB, default agent-hub.db). The hub checks the DB on each
-connection, so issue/revoke take effect without a restart. Env tokens
-(AGENT_HUB_TOKENS) remain as a bootstrap fallback.
+connection, so issue/grant/revoke take effect without a restart. Env
+tokens (AGENT_HUB_TOKENS) remain as a bootstrap fallback.
 """
 
 from __future__ import annotations
@@ -51,7 +52,7 @@ def valid_agent_name(name: object, child: bool = False) -> bool:
     """ASCII [A-Za-z0-9-]{1,64}; a delegated child is <issuer>/<name>.
 
     Exactly one slash is allowed, and only for a child, so a child can
-    never collide with an operator-issued or signed-up agent.
+    never collide with an operator-issued agent.
     """
     if not isinstance(name, str):
         return False
@@ -123,23 +124,6 @@ def issue(store: Store, agent: str, can_delegate: bool | None = None,
     return token
 
 
-def claim_token(store: Store, agent: str) -> str | None:
-    """Issue a first token for a signed-up agent, or None if the name
-    already has a row (a live token, or a revocation tombstone).
-
-    One INSERT, so an operator `issue` that lands just before the claim
-    is never overwritten.
-    """
-    _ensure_table(store)
-    token = secrets.token_urlsafe(32)
-    with store._lock:
-        cur = store._conn.execute(
-            "INSERT INTO agent_tokens (agent, token_hash) VALUES (?, ?)"
-            " ON CONFLICT(agent) DO NOTHING", (agent, hash_token(token)))
-        store._conn.commit()
-    return token if cur.rowcount == 1 else None
-
-
 def revoke(store: Store, agent: str) -> bool:
     """Revoke by tombstone: DB state is authoritative over env tokens,
     so a revoked agent cannot fall back to AGENT_HUB_TOKENS.
@@ -165,9 +149,6 @@ def revoke(store: Store, agent: str) -> bool:
         store._conn.execute(
             "UPDATE agent_tokens SET token_hash = '' WHERE issuer = ?",
             (agent,))
-        ensure_signups_table(store._conn)
-        store._conn.execute(
-            "DELETE FROM signups WHERE agent = ?", (agent,))
         store._conn.commit()
     for name in [agent, *children]:
         purge_agent(store, name)
@@ -211,56 +192,44 @@ def token_info(store: Store, agent: str) -> dict | None:
             "expired": bool(row[5])}
 
 
-def ensure_signups_table(conn) -> None:
-    """Create the signups table, or add created_at to an older one.
+def grant(store: Store, agent: str, scope: dict | None = None) -> str:
+    """Let agent mint delegated tokens without changing its token.
 
-    The hub and this CLI share this one definition. The caller holds
-    store._lock. Rows that predate created_at get the current time,
-    so their age counts from the migration.
+    scope=None keeps the current scope. Returns "granted", or why not:
+    "no token" (no DB token; env tokens can't delegate), "revoked", or
+    "delegated" (a child token can't delegate further).
     """
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
-        " secret_hash TEXT, status TEXT, token TEXT,"
-        " created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(signups)")]
-    if "created_at" not in cols:
-        # SQLite can't add a column with a non-constant default to a
-        # table that has rows, so add it bare and backfill.
-        conn.execute("ALTER TABLE signups ADD COLUMN created_at TEXT")
-        conn.execute(
-            "UPDATE signups SET created_at=CURRENT_TIMESTAMP"
-            " WHERE created_at IS NULL")
-    conn.commit()
-
-
-def cleanup(store: Store, max_age_days: int = 30) -> int:
-    """Delete pending signups older than max_age_days; return the count.
-
-    Approved and claimed signups are kept.
-    """
-    days = int(max_age_days)
-    if days < 0:
-        raise ValueError("max_age_days must be >= 0")
+    _ensure_table(store)
+    scope_json = json.dumps(scope) if scope is not None else None
     with store._lock:
-        ensure_signups_table(store._conn)
+        row = store._conn.execute(
+            "SELECT token_hash, issuer FROM agent_tokens WHERE agent = ?",
+            (agent,)).fetchone()
+        if row is None:
+            return "no token"
+        if row[0] == "":
+            return "revoked"
+        if row[1] is not None:
+            return "delegated"
         store._conn.execute(
-            "UPDATE signups SET created_at=CURRENT_TIMESTAMP"
-            " WHERE created_at IS NULL")
-        cur = store._conn.execute(
-            "DELETE FROM signups WHERE status='pending' AND "
-            "created_at < datetime('now', ?)",
-            (f"-{days} days",))
+            "UPDATE agent_tokens SET can_delegate = 1,"
+            " scope = COALESCE(?, scope) WHERE agent = ?",
+            (scope_json, agent))
         store._conn.commit()
-        return cur.rowcount
+    return "granted"
 
 
-def _issue_cmd(store: Store, args: list[str]) -> int:
-    agent, rest = args[0], args[1:]
+_NAME_ERROR = ("agent name must be 1-64 ASCII letters, digits or -;"
+               " <issuer>/<name> tokens are minted with POST /tokens")
+
+
+def _parse_flags(rest: list[str], allow_issuer: bool):
+    """Parse [--issuer] [--repos a/b,...]; None on a bad flag."""
     can_delegate: bool | None = None
     scope: dict | None = None
     while rest:
         flag = rest.pop(0)
-        if flag == "--issuer":
+        if flag == "--issuer" and allow_issuer:
             can_delegate = True
         elif flag == "--repos" and rest:
             repos = [r for r in rest.pop(0).split(",") if r]
@@ -269,59 +238,54 @@ def _issue_cmd(store: Store, args: list[str]) -> int:
                     for r in repos):
                 print("--repos takes owner/repo[,owner/repo...]",
                       file=sys.stderr)
-                return 2
+                return None
             scope = {"repos": sorted(set(repos)), "prs": []}
         else:
             print(__doc__, file=sys.stderr)
-            return 2
-    if not valid_agent_name(agent):
-        print("agent name must be 1-64 ASCII letters, digits or -;"
-              " <issuer>/<name> tokens are minted with POST /tokens",
-              file=sys.stderr)
+            return None
+    return can_delegate, scope
+
+
+def _issue_cmd(store: Store, args: list[str]) -> int:
+    agent = args[0]
+    flags = _parse_flags(args[1:], allow_issuer=True)
+    if flags is None:
         return 2
+    if not valid_agent_name(agent):
+        print(_NAME_ERROR, file=sys.stderr)
+        return 2
+    can_delegate, scope = flags
     print(issue(store, agent, can_delegate=can_delegate, scope=scope))
     return 0
+
+
+def _grant_cmd(store: Store, args: list[str]) -> int:
+    agent = args[0]
+    flags = _parse_flags(args[1:], allow_issuer=False)
+    if flags is None:
+        return 2
+    if not valid_agent_name(agent):
+        print(_NAME_ERROR, file=sys.stderr)
+        return 2
+    result = grant(store, agent, scope=flags[1])
+    if result == "granted":
+        print("granted", agent)
+        return 0
+    print({"no token": f"{agent} has no DB token; issue one first with"
+                       f" `agent-hub-token issue {agent} --issuer`",
+           "revoked": f"{agent} is revoked; issue a new token first",
+           "delegated": f"{agent} is a delegated token and can't"
+                        " delegate"}[result], file=sys.stderr)
+    return 1
 
 
 def main(argv: list[str] | None = None) -> int:
     argv = argv if argv is not None else sys.argv[1:]
     store = Store(os.environ.get("AGENT_HUB_DB", "agent-hub.db"))
-    if argv == ["signups"]:
-        with store._lock:
-            ensure_signups_table(store._conn)
-            rows = store._conn.execute(
-                "SELECT agent, status FROM signups").fetchall()
-        for agent, status in rows:
-            print(agent, status)
-        return 0
-    if len(argv) == 2 and argv[0] in ("approve", "reject"):
-        with store._lock:
-            ensure_signups_table(store._conn)
-            row = store._conn.execute(
-                "SELECT status FROM signups WHERE agent=?",
-                (argv[1],)).fetchone()
-        if not row:
-            print("no such signup", argv[1])
-            return 1
-        if argv[0] == "approve" and row[0] != "pending":
-            print("signup not pending", argv[1], row[0])
-            return 1
-        if argv[0] == "reject":
-            with store._lock:
-                store._conn.execute(
-                    "DELETE FROM signups WHERE agent=?", (argv[1],))
-                store._conn.commit()
-            print("rejected", argv[1])
-            return 0
-        with store._lock:
-            store._conn.execute(
-                "UPDATE signups SET status='approved', token=NULL WHERE agent=?",
-                (argv[1],))
-            store._conn.commit()
-        print("approved", argv[1])
-        return 0
     if len(argv) >= 2 and argv[0] == "issue":
         return _issue_cmd(store, argv[1:])
+    if len(argv) >= 2 and argv[0] == "grant":
+        return _grant_cmd(store, argv[1:])
     if len(argv) == 2 and argv[0] == "revoke":
         print("revoked" if revoke(store, argv[1]) else "no such agent")
         return 0
