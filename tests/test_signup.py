@@ -213,3 +213,93 @@ def test_get_shows_static_subscriptions_redacted(monkeypatch, tmp_path):
     other = c.get("/subscriptions/me", headers=_auth("u")).json()
     assert other["subscriptions"] == []
     assert other["subscriptions_source"] == "none"
+
+
+# --- review follow-ups from #43 --------------------------------------------
+
+def test_claim_never_overwrites_a_token_issued_after_the_check(monkeypatch,
+                                                               tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    secret = _signup(c)
+    assert main(["approve", "newbie"]) == 0
+    operator_token = {}
+    real = hub._name_taken
+
+    def check_then_operator_issues(agent):
+        taken = real(agent)
+        # the operator runs `agent-hub-token issue` right after the check
+        operator_token["t"] = issue(hub.store, agent)
+        return taken
+
+    monkeypatch.setattr(hub, "_name_taken", check_then_operator_issues)
+    r = _status(c, secret)
+    assert r.status_code == 409 and "token" not in r.text
+    monkeypatch.setattr(hub, "_name_taken", real)
+    assert c.get("/subscriptions/me",
+                 headers=_auth(operator_token["t"])).status_code == 200
+    # the signup is back to approved, not stuck as claimed
+    with hub.store._lock:
+        assert hub.store._conn.execute(
+            "SELECT status FROM signups WHERE agent='newbie'"
+        ).fetchone()[0] == "approved"
+
+
+def _queue(hub, agent, event_id="e1"):
+    hub.store.append({"id": event_id, "type": "pr.opened", "repo": "o/r",
+                      "pr": {"number": 1}, "payload": {"raw": {}}})
+    hub.store.queue_delivery(agent, event_id)
+    hub.store.queue_delivery(f"{agent}#webhook", event_id)
+
+
+def _queued(hub, agent):
+    with hub.store._lock:
+        return hub.store._conn.execute(
+            "SELECT count(*) FROM deliveries WHERE agent IN (?, ?)",
+            (agent, f"{agent}#webhook")).fetchone()[0]
+
+
+def test_self_delete_drops_queue_and_static_delivery(monkeypatch, tmp_path):
+    import asyncio
+    hub, c = _hub(monkeypatch, tmp_path, tokens={"grok": "t"},
+                  subscriptions={"grok": [{"events": ["pr.opened"]}]})
+    _queue(hub, "grok")
+    assert _queued(hub, "grok") == 2
+    assert c.delete("/signup/me", headers=_auth("t")).status_code == 200
+    assert _queued(hub, "grok") == 0
+    # the static subscription no longer delivers to the deleted agent
+    asyncio.run(hub._dispatch({"id": "e2", "type": "pr.opened",
+                               "repo": "o/r", "pr": {"number": 1},
+                               "payload": {"raw": {}}}))
+    assert _queued(hub, "grok") == 0
+    # an operator re-issuing the name gets no replay
+    token = issue(hub.store, "grok")
+    assert hub.store.pending("grok") == []
+    assert c.get("/subscriptions/me", headers=_auth(token)).status_code == 200
+
+
+def test_cli_revoke_drops_queued_deliveries(monkeypatch, tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    issue(hub.store, "lumi")
+    _queue(hub, "lumi")
+    assert main(["revoke", "lumi"]) == 0
+    assert _queued(hub, "lumi") == 0
+
+
+def test_issuer_self_delete_closes_children_connections(monkeypatch,
+                                                        tmp_path):
+    hub, c = _hub(monkeypatch, tmp_path)
+    lead = issue(hub.store, "lead", can_delegate=True)
+    child = c.post("/tokens", json={"agent": "w1", "repos": ["o/r"]},
+                   headers=_auth(lead)).json()["token"]
+    closed = []
+
+    class FakeWS:
+        async def close(self, code=1000):
+            closed.append(code)
+
+    hub._connections["lead/w1"] = FakeWS()
+    hub._connection_tokens["lead/w1"] = child
+    assert c.delete("/signup/me", headers=_auth(lead)).status_code == 200
+    assert "lead/w1" not in hub._connections
+    assert "lead/w1" not in hub._connection_tokens
+    assert c.get("/subscriptions/me", headers=_auth(child)).status_code == 401

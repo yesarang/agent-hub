@@ -225,3 +225,64 @@ def test_one_agent_failing_does_not_stop_the_others(monkeypatch, tmp_path,
     assert [e["id"] for e in hub.store.pending("good")] == ["e1", "e2"]
     assert hub.store.pending("bad") == []
     assert "to bad failed" in caplog.text
+
+
+# --- review follow-ups from #42 --------------------------------------------
+
+def test_huge_integer_duration_is_rejected_not_500(monkeypatch, tmp_path):
+    assert not valid_duration(10 ** 400)
+    hub, c = _hub(monkeypatch, tmp_path, tokens={"grok": "t"})
+    r = c.put("/subscriptions/me", content=(
+        b'{"subscriptions": [{"name": "b", "events": ["pr.comment"],'
+        b' "delivery": {"batch": {"max_wait": 1' + b"0" * 400 + b'}}}]}'),
+        headers={"Authorization": "Bearer t",
+                 "Content-Type": "application/json"})
+    assert r.status_code == 422, r.text
+
+
+@pytest.mark.parametrize("name", ["   ", "\t", "\n"])
+def test_whitespace_name_is_rejected(name):
+    with pytest.raises(ValueError, match="require a name"):
+        validate_subscription({"name": name, "events": ["a"],
+                               "delivery": {"batch": {"max_wait": "1h"}}})
+    with pytest.raises(ValueError, match="require a name"):
+        validate_subscription({"name": name, "condition": {"all": ["a"]}})
+
+
+@pytest.mark.parametrize("address", ["224.0.0.1", "233.252.0.1",
+                                     "239.255.255.250", "ff0e::1"])
+def test_multicast_webhook_hosts_are_rejected(monkeypatch, tmp_path,
+                                              address):
+    from agent_hub.webhook_delivery import validate_target
+    family = 10 if ":" in address else 2
+    hub, c = _hub(monkeypatch, tmp_path, tokens={"grok": "t"},
+                  resolve=[(family, 1, 6, "", (address, 443))])
+    r = c.put("/subscriptions/me/webhook",
+              json={"url": WEBHOOK["url"], "secret": "s"},
+              headers={"Authorization": "Bearer t"})
+    assert r.status_code == 422 and "non-public" in r.text
+    literal = f"[{address}]" if ":" in address else address
+    with pytest.raises(ValueError, match="public address"):
+        validate_target({"url": f"https://{literal}/hook", "secret": "s"})
+
+
+def _import_hub_with_text(tmp_path, text):
+    path = tmp_path / "subscriptions.json"
+    path.write_text(text)
+    env = dict(os.environ, AGENT_HUB_SUBSCRIPTIONS=str(path),
+               AGENT_HUB_DB=str(tmp_path / "hub.db"), PYTHONPATH="src")
+    return subprocess.run(
+        [sys.executable, "-c", "import agent_hub.hub"],
+        capture_output=True, text=True, env=env,
+        cwd=Path(__file__).parent.parent)
+
+
+@pytest.mark.parametrize("text, message", [
+    ("{", "not valid JSON"),
+    ("[]", "must be an object mapping agent names"),
+    ('{"lead": {"events": ["pr.opened"]}}', "subscriptions for lead must be"),
+])
+def test_static_file_shape_errors_are_clear(tmp_path, text, message):
+    result = _import_hub_with_text(tmp_path, text)
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr and message in result.stderr

@@ -23,7 +23,7 @@ def valid_duration(value: Any) -> bool:
         return False
     try:
         seconds = parse_duration(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False
     return seconds is not None and math.isfinite(seconds) and seconds >= 0
 
@@ -31,8 +31,8 @@ def valid_duration(value: Any) -> bool:
 def validate_subscription(sub: Any) -> None:
     """Raise ValueError if sub is not a subscription the hub can run.
 
-    A `condition.all` or batch subscription needs a non-empty string
-    `name`: gate and batch state are keyed by it, so two unnamed ones
+    A `condition.all` or batch subscription needs a string `name` that
+    is not empty or only whitespace: gate and batch state are keyed by it, so two unnamed ones
     for the same agent would share state.
     """
     if not isinstance(sub, dict):
@@ -66,7 +66,8 @@ def validate_subscription(sub: Any) -> None:
                 raise ValueError(
                     f"invalid batch {key}: use a non-negative number of"
                     " seconds or <n>s, <n>m, <n>h or <n>d")
-    if (cond_all is not None or batch is not None) and not sub.get("name"):
+    if (cond_all is not None or batch is not None) and not (
+            sub.get("name") or "").strip():
         raise ValueError("condition/batch subscriptions require a name")
     if cond_all is not None and batch is not None:
         raise ValueError("condition.all with delivery.batch is not supported")

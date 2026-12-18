@@ -88,6 +88,15 @@ async def deliver_webhook(
             await client.aclose()
 
 
+def is_public_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Whether a webhook may be sent to ip: a global unicast address.
+
+    `is_global` alone is true for some multicast ranges, so those are
+    excluded explicitly.
+    """
+    return ip.is_global and not ip.is_multicast
+
+
 def validate_target(target: dict[str, Any]) -> None:
     """Reject unsigned or non-HTTPS webhook targets at load time."""
     url = target.get("url", "")
@@ -106,7 +115,7 @@ def validate_target(target: dict[str, Any]) -> None:
         # Non-canonical numeric literals (2130706433, 0x7f000001, 0177.0.0.1)
         if host.replace(".", "").isdigit() or host.startswith("0x"):
             raise ValueError("webhook target host must be canonical")
-    if ip and not ip.is_global:
+    if ip and not is_public_address(ip):
         raise ValueError("webhook target must be a public address")
     if target.get("auth") not in (None, "bearer"):
         raise ValueError(f"unsupported webhook auth: {target.get('auth')!r}")
