@@ -575,6 +575,18 @@ async def put_my_subscription(request: Request,
             raise HTTPException(422, "filter must be an object")
         if "condition" in sub and not isinstance(sub["condition"], dict):
             raise HTTPException(422, "condition must be an object")
+        delivery = sub.get("delivery")
+        if isinstance(delivery, dict) and "batch" in delivery:
+            batch = delivery["batch"]
+            if not isinstance(batch, dict):
+                raise HTTPException(422, "batch must be an object")
+            for key in ("max_wait", "quiet_period"):
+                if key in batch:
+                    try:
+                        if parse_duration(batch[key]) is None:
+                            raise ValueError
+                    except Exception:
+                        raise HTTPException(422, f"invalid batch {key}")
         cond_all = sub.get("condition", {}).get("all")
         if cond_all is not None and not isinstance(cond_all, list):
             raise HTTPException(422, "condition.all must be a list")
