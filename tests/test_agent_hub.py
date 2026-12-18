@@ -692,15 +692,14 @@ def test_signup_and_subscription_api(monkeypatch, tmp_path):
     secret = r.json()["secret"]
     assert c.get("/signup/new-agent",
                  headers={"X-Signup-Secret": secret}).json()["status"] == "pending"
-    from agent_hub.token_cli import issue
-    token = issue(hub.store, "new-agent")
     with hub.store._lock:
         hub.store._conn.execute(
-            "UPDATE signups SET status='approved', token=? WHERE agent=?",
-            (token, "new-agent"))
+            "UPDATE signups SET status='approved' WHERE agent=?",
+            ("new-agent",))
         hub.store._conn.commit()
     r = c.get("/signup/new-agent", headers={"X-Signup-Secret": secret})
-    assert r.json()["token"] == token
+    token = r.json()["token"]
+    assert token
     # token delivered once
     assert "token" not in c.get(
         "/signup/new-agent", headers={"X-Signup-Secret": secret}).json()

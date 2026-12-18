@@ -107,11 +107,10 @@ def main(argv: list[str] | None = None) -> int:
                 store._conn.commit()
             print("rejected", argv[1])
             return 0
-        token = issue(store, argv[1])
         with store._lock:
             store._conn.execute(
-                "UPDATE signups SET status='approved', token=? WHERE agent=?",
-                (token, argv[1]))
+                "UPDATE signups SET status='approved', token=NULL WHERE agent=?",
+                (argv[1],))
             store._conn.commit()
         print("approved", argv[1])
         return 0

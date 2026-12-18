@@ -544,14 +544,16 @@ async def signup_status(agent: str,
             (agent,)).fetchone()
     if not row or not hmac.compare_digest(row[0], hash_token(secret)):
         raise HTTPException(401, "invalid secret")
-    if row[1] == "approved" and row[2]:
+    if row[1] == "approved":
         with store._lock:
             cur = store._conn.execute(
-                "UPDATE signups SET token=NULL WHERE agent=? AND token=?",
-                (agent, row[2]))
+                "UPDATE signups SET status='claimed' WHERE agent=? "
+                "AND status='approved'", (agent,))
             store._conn.commit()
         if cur.rowcount == 1:
-            return {"agent": agent, "status": "approved", "token": row[2]}
+            from .token_cli import issue
+            return {"agent": agent, "status": "approved",
+                    "token": issue(store, agent)}
         return {"agent": agent, "status": "approved"}
     return {"agent": agent, "status": row[1]}
 
