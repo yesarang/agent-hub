@@ -20,4 +20,7 @@ down is replayed on reconnect.
 
     deploy/daemon/install-daemon.sh ~/.config/agent-hub/daemon.json
 
+Operator commands (updating the hub, checking the subscription file,
+delegated tokens) are in docs/operations.md.
+
 Platform integrations live in `deploy/<platform>/` (for example `deploy/hatch/`); shared daemon files are in `deploy/daemon/`.
