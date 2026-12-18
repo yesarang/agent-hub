@@ -145,11 +145,18 @@ def revoke(store: Store, agent: str) -> bool:
     so a revoked agent cannot fall back to AGENT_HUB_TOKENS.
 
     Revoking an issuer also revokes every token it delegated. The
-    agent's queued deliveries are dropped, so a later holder of the name
-    gets no replay.
+    agent's and its children's subscriptions, webhook targets, gate and
+    batch state and queued deliveries are deleted, so a later holder of
+    a name gets no replay. A CLI revoke runs outside the hub process, so
+    it can't close live connections; the hub's token recheck drops them
+    within 30 seconds.
     """
+    from .delegation import purge_agent  # delegation imports this module
+
     _ensure_table(store)
     with store._lock:
+        children = [r[0] for r in store._conn.execute(
+            "SELECT agent FROM agent_tokens WHERE issuer = ?", (agent,))]
         store._conn.execute(
             "INSERT INTO agent_tokens (agent, token_hash) VALUES (?, '')"
             " ON CONFLICT(agent) DO UPDATE SET token_hash = '',"
@@ -161,10 +168,9 @@ def revoke(store: Store, agent: str) -> bool:
         ensure_signups_table(store._conn)
         store._conn.execute(
             "DELETE FROM signups WHERE agent = ?", (agent,))
-        store._conn.execute(
-            "DELETE FROM deliveries WHERE agent IN (?, ?)",
-            (agent, f"{agent}#webhook"))
         store._conn.commit()
+    for name in [agent, *children]:
+        purge_agent(store, name)
     return True
 
 

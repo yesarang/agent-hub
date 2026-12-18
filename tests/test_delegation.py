@@ -76,6 +76,18 @@ def _backdate_expiry(store, agent):
 
 # --- names, schema and scope helpers -------------------------------------
 
+
+def _store_subs(hub, agent, subs):
+    """Save dynamic subscriptions straight to the database, skipping the
+    PUT checks (as if saved before a scope change). The hub reloads them
+    from the database before each dispatch."""
+    import json as _json
+    with hub.store._lock:
+        hub.store._conn.execute(
+            "INSERT OR REPLACE INTO dynamic_subscriptions VALUES (?, ?)",
+            (agent, _json.dumps(subs)))
+        hub.store._conn.commit()
+
 def test_agent_names():
     assert valid_agent_name("sunny-taxy")
     assert not valid_agent_name("a/b")
@@ -277,7 +289,7 @@ def test_dispatch_time_enforcement(monkeypatch, tmp_path):
           json={"subscriptions": [{"events": ["pr.comment"]}]})
     # A filter too broad for the scope (say, saved before narrowing)
     # still can't leak events.
-    hub._dynamic_subs["lead/p"] = [{"events": ["pr.comment"]}]
+    _store_subs(hub, "lead/p", [{"events": ["pr.comment"]}])
     for ev in (_event("pr.comment", number=5, eid="in"),
                _event("pr.comment", number=6, eid="other-pr"),
                _event("pr.comment", repo="o/x", number=5, eid="other-repo")):
@@ -285,7 +297,7 @@ def test_dispatch_time_enforcement(monkeypatch, tmp_path):
     assert [e["id"] for e in hub.store.pending("lead/p")] == ["in"]
     assert len(hub.store.pending("plain")) == 3
     # Slash names are reserved for delegated tokens.
-    hub._dynamic_subs["ghost/x"] = [{"events": ["pr.comment"]}]
+    _store_subs(hub, "ghost/x", [{"events": ["pr.comment"]}])
     asyncio.run(hub._dispatch(_event("pr.comment", eid="ghost")))
     assert hub.store.pending("ghost/x") == []
 
@@ -461,7 +473,9 @@ def test_closed_pr_queued_events_are_pruned(monkeypatch, tmp_path):
          "delivery": {"batch": {"max_wait": "1h"}}}]})
     assert r.status_code == 200, r.text
     # ci.completed has no pr field; it names its PRs in ci.pr_numbers.
-    hub._dynamic_subs["lead/two"][0]["filter"] = {"repo": "o/r"}
+    subs = [dict(s) for s in hub._dynamic_subs["lead/two"]]
+    subs[0]["filter"] = {"repo": "o/r"}
+    _store_subs(hub, "lead/two", subs)
     ci = {"id": "ci56", "type": "ci.completed", "repo": "o/r",
           "ci": {"pr_numbers": [5, 6]}, "payload": {"raw": {}}}
     for ev in (_event("pr.comment", number=5, eid="c5"),
@@ -498,7 +512,7 @@ def test_prune_leaves_other_agents_alone(monkeypatch, tmp_path):
     whole = _mint(c, lead, agent="whole", repos=["o/r"]).json()["token"]
     c.put("/subscriptions/me", headers=_auth(whole), json={"subscriptions": [
         {"events": ["pr.comment"], "filter": {"repo": "o/r"}}]})
-    hub._dynamic_subs["lead/two"] = [{"events": ["pr.comment"]}]
+    _store_subs(hub, "lead/two", [{"events": ["pr.comment"]}])
     asyncio.run(hub._dispatch(_event("pr.comment", number=5, eid="c5")))
     _pr_webhook(c, "closed", number=5)
     assert hub.store.pending("lead/two") == []
