@@ -108,6 +108,12 @@ def cleanup(store, max_age_days=30):
             "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
             " secret_hash TEXT, status TEXT, token TEXT,"
             " created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        cols = [r[1] for r in store._conn.execute(
+            "PRAGMA table_info(signups)")]
+        if "created_at" not in cols:
+            store._conn.execute(
+                "ALTER TABLE signups ADD COLUMN created_at TEXT"
+                " DEFAULT CURRENT_TIMESTAMP")
         cur = store._conn.execute(
             "DELETE FROM signups WHERE status='pending' AND "
             "created_at < datetime('now', ?)",
