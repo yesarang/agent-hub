@@ -99,3 +99,18 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def cleanup(store, max_age_days=30):
+    """Delete stale pending signups (older than max_age_days)."""
+    with store._lock:
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
+            " secret_hash TEXT, status TEXT, token TEXT,"
+            " created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        cur = store._conn.execute(
+            "DELETE FROM signups WHERE status='pending' AND "
+            "created_at < datetime('now', ?)",
+            (f"-{int(max_age_days)} days",))
+        store._conn.commit()
+        return cur.rowcount
