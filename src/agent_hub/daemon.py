@@ -4,6 +4,8 @@ Config (JSON file, path from AGENT_HUB_DAEMON_CONFIG or ./daemon.json):
 {
   "hub_url": "wss://hub.example.com/subscribe",
   "token": "agent-token",
+  // or "token_file": "~/.config/agent-hub/agent-token.txt" (mode 600),
+  // so the token stays out of the config file
   "adapter": {"kind": "command", "command": ["my-agent", "wake"]}
   // or {"kind": "file", "dir": "/path/to/inbox"}
   // or {"kind": "http", "url": "http://127.0.0.1:9000/wake"}
@@ -73,10 +75,25 @@ async def run(config: dict[str, Any]) -> None:
             backoff = min(backoff * 2, 60)
 
 
+def load_config(path: str) -> dict[str, Any]:
+    config = json.loads(Path(path).read_text())
+    if not config.get("token") and config.get("token_file"):
+        token_file = Path(config["token_file"]).expanduser()
+        if not token_file.is_absolute():
+            # Relative to the config, not the CWD (launchd starts in /).
+            token_file = Path(path).parent / token_file
+        if token_file.stat().st_mode & 0o077:
+            print(f"agent-hub daemon: warning: {token_file} is readable by "
+                  "other users; chmod 600 it", file=sys.stderr)
+        config["token"] = token_file.read_text().strip()
+    if not config.get("token"):
+        raise ValueError(f"{path}: set token or token_file")
+    return config
+
+
 def main() -> None:
     path = os.environ.get("AGENT_HUB_DAEMON_CONFIG", "daemon.json")
-    config = json.loads(Path(path).read_text())
-    asyncio.run(run(config))
+    asyncio.run(run(load_config(path)))
 
 
 if __name__ == "__main__":
