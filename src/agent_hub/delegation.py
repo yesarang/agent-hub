@@ -188,15 +188,20 @@ def revoke_child(store: Store, issuer: str, agent: str) -> bool:
     return cur.rowcount == 1
 
 
-def close_pr(store: Store, repo: str, number: int) -> list[str]:
+def close_pr(store: Store, repo: str, number: int,
+             keep_event_id: str | None = None) -> list[str]:
     """Narrow PR-only child tokens when repo#number merges or closes.
 
     The PR leaves each such token's scope; a token left with no PR is
-    revoked, and the sweeper removes it later. Returns revoked agents.
+    revoked, and the sweeper removes it later. A token that keeps other
+    PRs also loses its queued deliveries and batched events that are no
+    longer in scope, except keep_event_id (the merge or close event
+    itself, which the child should still get). Returns revoked agents.
     Tokens that hold any whole repo are left alone.
     """
     key = f"{repo}#{number}"
     revoked: list[str] = []
+    narrowed: list[tuple[str, dict[str, list[str]]]] = []
     with store._lock:
         ensure_agent_tokens_table(store._conn)
         rows = store._conn.execute(
@@ -211,13 +216,54 @@ def close_pr(store: Store, repo: str, number: int) -> list[str]:
                 store._conn.execute(
                     "UPDATE agent_tokens SET scope = ? WHERE agent = ?",
                     (json.dumps(scope), agent))
+                narrowed.append((agent, scope))
             else:
                 store._conn.execute(
                     "UPDATE agent_tokens SET token_hash = '' WHERE agent = ?",
                     (agent,))
                 revoked.append(agent)
         store._conn.commit()
+    for agent, scope in narrowed:
+        prune_out_of_scope(store, agent, scope, keep_event_id)
     return revoked
+
+
+def prune_out_of_scope(store: Store, agent: str,
+                       scope: dict[str, list[str]],
+                       keep_event_id: str | None = None) -> int:
+    """Drop agent's unacked deliveries and batched events outside scope.
+
+    Covers websocket replay and the webhook retry worker (both read
+    deliveries) and the batch flush (reads batch_queue). Returns the
+    number of rows removed.
+    """
+    removed = 0
+    with store._lock:
+        tables = {r[0] for r in store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+        queued = store._conn.execute(
+            "SELECT d.agent, d.event_id, e.body FROM deliveries d"
+            " JOIN events e ON e.id = d.event_id"
+            " WHERE d.agent IN (?, ?) AND d.acked = 0",
+            (agent, f"{agent}#webhook")).fetchall()
+        batched = store._conn.execute(
+            "SELECT b.event_id, e.body FROM batch_queue b"
+            " JOIN events e ON e.id = b.event_id WHERE b.agent = ?",
+            (agent,)).fetchall() if "batch_queue" in tables else []
+        for key, event_id, body in queued:
+            if event_id != keep_event_id and \
+                    not event_in_scope(scope, json.loads(body)):
+                removed += store._conn.execute(
+                    "DELETE FROM deliveries WHERE agent = ? AND event_id = ?",
+                    (key, event_id)).rowcount
+        for event_id, body in batched:
+            if event_id != keep_event_id and \
+                    not event_in_scope(scope, json.loads(body)):
+                removed += store._conn.execute(
+                    "DELETE FROM batch_queue WHERE agent = ? AND event_id = ?",
+                    (agent, event_id)).rowcount
+        store._conn.commit()
+    return removed
 
 
 def purge_agent(store: Store, agent: str) -> None:
