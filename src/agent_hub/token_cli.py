@@ -54,6 +54,11 @@ def revoke(store: Store, agent: str) -> bool:
             "INSERT INTO agent_tokens (agent, token_hash) VALUES (?, '')"
             " ON CONFLICT(agent) DO UPDATE SET token_hash = ''",
             (agent,))
+        store._conn.execute(
+            "CREATE TABLE IF NOT EXISTS signups (agent TEXT PRIMARY KEY,"
+            " secret_hash TEXT, status TEXT, token TEXT)")
+        store._conn.execute(
+            "DELETE FROM signups WHERE agent = ?", (agent,))
         store._conn.commit()
     return True
 
