@@ -12,6 +12,7 @@ dependencies = ["fastapi", "uvicorn", "websockets", "httpx", "pyjwt[crypto]"]
 [project.scripts]
 agent-hub-daemon = "agent_hub.daemon:main"
 agent-hub-token = "agent_hub.token_cli:main"
+agent-hub-app-setup = "agent_hub.app_setup:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

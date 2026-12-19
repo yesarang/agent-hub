@@ -20,6 +20,10 @@ down is replayed on reconnect.
 
     deploy/daemon/install-daemon.sh ~/.config/agent-hub/daemon.json
 
+Each hub needs its own GitHub App with the hub's webhook URL;
+`agent-hub-app-setup` creates one from a manifest (see
+deploy/github-app/README.md).
+
 Operator commands (updating the hub, checking the subscription file,
 delegated tokens) are in docs/operations.md.
 
