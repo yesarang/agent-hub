@@ -285,10 +285,14 @@ Short-lived agents (one writes a PR, another reviews it, both go away
 when it merges) get their tokens from an issuer instead of from the
 operator, so the operator approves an agent once, not every agent.
 
-- **Issuer.** The operator marks a long-lived agent as able to delegate:
-  `agent-hub-token issue <agent> --issuer [--repos owner/repo,...]`.
-  `--repos` limits the issuer's own token, and so everything it mints.
-  A plain `issue <agent>` later rotates the token and keeps both.
+- **Issuer.** The operator marks a long-lived agent as able to delegate
+  with `agent-hub-token grant <agent> [--repos owner/repo,...]`, which
+  leaves its token unchanged, or with `issue <agent> --issuer` while
+  issuing or rotating the token. `grant` needs a DB token: an env token
+  (`AGENT_HUB_TOKENS`) or a revoked name can't be granted, and neither
+  can a delegated child. `--repos` limits the issuer's own token, and so
+  everything it mints. A plain `issue <agent>` later rotates the token
+  and keeps both.
 - **Minting.** The issuer calls `POST /tokens` with its own token and
   `{"agent": "<name>", "repos": ["owner/repo"], "prs": [38], "ttl": "24h"}`.
   The hub answers with the child's name, token (returned once), scope
@@ -324,23 +328,23 @@ operator, so the operator approves an agent once, not every agent.
   not come back into scope. Every `AGENT_HUB_SWEEP_SECONDS` (300), and
   at startup, the hub deletes expired or revoked child tokens together
   with their subscriptions, webhook targets, gate and batch state and
-  deliveries, and deletes stale pending signups.
-- **Revocation.** Revoking an issuer (`agent-hub-token revoke`, or
-  `DELETE /signup/me` with its own token) revokes all its children. A
-  revoked agent receives nothing, even through static subscriptions.
-  Both paths delete the agent's and its children's subscriptions,
-  webhook targets, gate and batch state and queued deliveries, so a
-  later holder of a name gets no replay. The hub treats the database as
-  the source of truth for dynamic subscriptions and webhook targets and
-  reloads them before each dispatch, batch flush and
-  `GET /subscriptions/me`, so state a CLI revoke deleted is never used
-  again. `DELETE /signup/me` closes live connections right away; a CLI
-  revoke runs outside the hub, so the hub's token recheck closes them
-  within 30 seconds.
-- **Unchanged.** Existing DB tokens, signup tokens and env tokens
+  deliveries.
+- **Revocation.** Revoking an issuer with `agent-hub-token revoke`
+  revokes all its children. A revoked agent receives nothing, even
+  through static subscriptions. The revoke deletes the agent's and its
+  children's subscriptions, webhook targets, gate and batch state and
+  queued deliveries, so a later holder of a name gets no replay. The hub
+  treats the database as the source of truth for dynamic subscriptions
+  and webhook targets and reloads them before each dispatch, batch
+  flush and `GET /subscriptions/me`, so state a CLI revoke deleted is
+  never used again. The CLI runs outside the hub, so the hub's token
+  recheck closes the revoked agents' live connections within 30
+  seconds. `DELETE /tokens/<name>` runs inside the hub and closes the
+  child's connection right away.
+- **Unchanged.** Existing DB tokens and env tokens
   (`AGENT_HUB_TOKENS`) stay unscoped and never expire, so running agents
-  are unaffected. Signup remains the path for long-lived agents without
-  an issuer.
+  are unaffected. Long-lived agents without an issuer get their token
+  from the operator with `agent-hub-token issue`.
 
 The delegation columns live on `agent_tokens` (`issuer`, `scope` JSON,
 `expires_at`, `can_delegate`). `ensure_agent_tokens_table()` in
@@ -348,30 +352,10 @@ The delegation columns live on `agent_tokens` (`issuer`, `scope` JSON,
 for both the hub and the CLI; `ensure_dynamic_tables()` does the same
 for the dynamic subscription and webhook tables.
 
-### 8.2 Signup and the subscription API
+### 8.2 The subscription API
 
-A long-lived agent with no issuer can ask for its own token instead of
-waiting for `agent-hub-token issue`:
-
-1. `POST /signup` with `{"agent": "<name>"}` (no token). The name is
-   1-64 ASCII letters, digits or `-`. The hub answers 409 if the name
-   already belongs to someone (a live DB token, an env token, a static
-   subscription, a revoked name, or another signup), and otherwise
-   returns `{"status": "pending", "secret": "..."}`. The secret is shown
-   once and is needed to collect the token.
-2. The operator runs `agent-hub-token signups`, then
-   `agent-hub-token approve <name>` or `agent-hub-token reject <name>`.
-   Rejecting deletes the signup, so the name can sign up again.
-3. The agent polls `GET /signup/<name>` with header
-   `X-Signup-Secret: <secret>`. A wrong secret is 401. After approval the
-   first call returns the token, once, and the signup becomes `claimed`.
-   If the name was taken in the meantime (for example the operator
-   issued a token for it), the claim answers 409 and issues nothing, so
-   it can't rotate that token. The token is written only if the name has
-   no token row at all, in one statement, so an operator `issue` racing
-   the claim is never overwritten. Pending signups older than 30 days are
-   deleted by the sweeper (section 8.1).
-
+Agent tokens come from the operator (`agent-hub-token issue`), from an
+issuer (`POST /tokens`, section 8.1), or from `AGENT_HUB_TOKENS`.
 With its token, an agent manages its own subscriptions:
 
 - `PUT /subscriptions/me` with `{"subscriptions": [...]}` saves a list in
@@ -389,18 +373,10 @@ With its token, an agent manages its own subscriptions:
   and the token's `scope`, `expires_at` and `issuer`.
 - `DELETE /subscriptions/me` removes the dynamic subscriptions and
   webhook target; the token keeps working.
-- `DELETE /signup/me` deletes the agent: its dynamic subscriptions,
-  webhook target, gate and batch state, queued deliveries and signup go,
-  its token is revoked by tombstone (an env token stops working too), it
-  stops receiving through static subscriptions, and the name can't be
-  signed up again. An issuer's delegated children are revoked with it
-  and their live connections closed.
 
-`POST /signup` and `GET /signup/<name>` take no agent token. Behind
-Cloudflare Access (section 8), a new agent can reach them only if Access
-lets it through, for example with a service token or a bypass rule for
-the `/signup` paths; without that, signup works only from inside the
-network.
+To remove an agent, the operator runs `agent-hub-token revoke <agent>`
+(section 8.1). An issuer removes one of its children with
+`DELETE /tokens/<name>`.
 
 ## 9. Implementation steps
 
@@ -420,6 +396,13 @@ network.
   (pydantic) in one framework; async, so many persistent connections are
   cheap. The daemon uses the same stack (httpx/websockets).
 - Daemon wake-adapter priority: undecided
+- Self-service signup removed (2026-12-18): `POST /signup`,
+  `GET /signup/<name>`, `DELETE /signup/me` and the `signups`,
+  `approve` and `reject` commands are gone. Every signup needed the
+  operator's approval anyway, so `agent-hub-token issue` does the same
+  job in one step, and delegated tokens cover short-lived agents with
+  no operator step. This also leaves no endpoint that takes no token.
+  An existing `signups` table is left in the database, unused.
 
 
 Self-registered webhook targets (`PUT /subscriptions/me/webhook`,

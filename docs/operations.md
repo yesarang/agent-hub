@@ -32,7 +32,7 @@ New tables are created at startup; no migration step is needed. Optional
 settings for delegated tokens: `AGENT_HUB_TOKEN_DEFAULT_TTL` (default 24h)
 and `AGENT_HUB_TOKEN_MAX_TTL` (default 7d).
 
-Token changes (`agent-hub-token issue`, `revoke`, `approve`) take effect
+Token changes (`agent-hub-token issue`, `grant`, `revoke`) take effect
 without a restart.
 
 ## 2. Check the subscription file before a restart
@@ -60,15 +60,26 @@ ValueError: /path/to/subscriptions.json: subscription for sunny: invalid batch m
 ## 3. Delegated tokens
 
 Let an agent mint scoped, expiring tokens for its own child agents
-(docs/design.md section 8.1). Run the CLI against the hub's database:
+(docs/design.md section 8.1). Run the CLI against the hub's database.
+For an agent that already has a token, `grant` keeps its token as it is:
+
+```sh
+AGENT_HUB_DB=/path/to/agent-hub.db \
+  .venv/bin/agent-hub-token grant <agent> --repos owner/repo
+```
+
+For a new agent, issue its token and the permission in one step. The
+token is printed once:
 
 ```sh
 AGENT_HUB_DB=/path/to/agent-hub.db \
   .venv/bin/agent-hub-token issue <agent> --issuer --repos owner/repo
 ```
 
-The token is printed once. Running `issue` for an agent that already has
-a token rotates it: the old token stops working.
+Running `issue` for an agent that already has a token rotates it: the
+old token stops working. `--repos` is optional in both commands; it
+limits the agent, and everything it delegates, to those repos. An agent
+that only has an env token (`AGENT_HUB_TOKENS`) needs an `issue` first.
 
 The issuer then mints a child token with its own token. The child is
 named `<agent>/<name>`, and its token is returned once:
