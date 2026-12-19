@@ -12,8 +12,10 @@ Usage:
 tokens for child agents named <agent>/<name> with POST /tokens (see
 docs/design.md), without changing its token. `issue --issuer` does the
 same while issuing or rotating the token. --repos limits the token, and
-so everything it delegates, to those repos. Rotating a token with plain
-`issue` keeps its delegation and --repos.
+so everything it delegates, to those repos. It replaces the token's repo
+list rather than adding to it, so list every repo the agent should keep.
+Without --repos the scope stays as it is, and rotating a token with
+plain `issue` keeps its delegation and --repos.
 
 Tokens are stored hashed (SHA-256) in the hub SQLite DB
 (AGENT_HUB_DB, default agent-hub.db). The hub checks the DB on each
