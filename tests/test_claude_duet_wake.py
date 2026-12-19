@@ -100,6 +100,14 @@ def test_claude_command_allows_only_sendmessage():
     assert SESSION in command[-1] and "<<<\nagent-hub: x a/b\n>>>" in command[-1]
 
 
+def test_claude_command_streams_json_in_both_modes():
+    for full in (False, True):
+        command = wake.build_claude_command("/bin/claude", SESSION, "m", full=full)
+        flags = command[:-2]
+        assert flags[flags.index("--output-format") + 1] == "stream-json"
+        assert "--verbose" in flags
+
+
 def test_claude_command_is_slim_by_default():
     command = wake.build_claude_command("/bin/claude", SESSION, "agent-hub: x a/b")
     flags = command[8:-2]
@@ -112,9 +120,10 @@ def test_claude_command_is_slim_by_default():
 
 def test_full_relay_keeps_the_default_run():
     command = wake.build_claude_command("/bin/claude", SESSION, "m", full=True)
-    assert command[:9] == ["/bin/claude", "-p", "--model", "haiku",
-                           "--tools", "SendMessage",
-                           "--allowedTools", "SendMessage", "--"]
+    assert command[:12] == ["/bin/claude", "-p", "--model", "haiku",
+                            "--tools", "SendMessage",
+                            "--allowedTools", "SendMessage",
+                            "--output-format", "stream-json", "--verbose", "--"]
     env = Env(extra=["--full-relay"])
     assert env.args.full_relay and "--full-relay" in wake.forwarded_args(env.args)
     run, _ = fake_run([(0, True)])
@@ -160,15 +169,50 @@ def run_wake(env, event):
     return code, popen
 
 
+def stream(result=None, *, call=True, model_text="Done.", is_error=False,
+           structured=None):
+    """Stream-json stdout of a relay run.
+
+    `call`: whether the model called SendMessage. `result`: the text of
+    SendMessage's tool_result, or None for a run that stopped before it.
+    """
+    lines = [{"type": "system", "subtype": "init"}]
+    if call:
+        lines.append({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "SendMessage",
+             "input": {"to": SESSION, "message": "m"}}]}})
+    if call and result is not None:
+        event = {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1",
+             "content": [{"type": "text", "text": result}],
+             "is_error": is_error}]}}
+        if structured is not None:
+            event["tool_use_result"] = structured
+        lines.append(event)
+    lines.append({"type": "assistant", "message": {"content": [
+        {"type": "text", "text": model_text}]}})
+    lines.append({"type": "result", "subtype": "success", "result": model_text})
+    return "\n".join(json.dumps(line) for line in lines) + "\n"
+
+
+OK_STREAM = stream('{"success":true,"message":"delivered"}')
+FAIL_STREAM = stream('{"success":false,"error":"no such session"}')
+UNKNOWN_STREAM = stream(None)  # SendMessage called, run ended before its result
+
+
 def fake_run(results):
-    """subprocess.run stand-in: pops (exit code, ok) per call, records messages."""
+    """subprocess.run stand-in: pops (exit code, ok) per call, records messages.
+
+    ok is True (SendMessage succeeded), False (it failed) or None (it was
+    called but the run shows no result).
+    """
     sent = []
 
     def run(command, **kwargs):
         code, ok = results.pop(0)
         prompt = command[-1]
         sent.append(prompt.split("<<<\n", 1)[1].rsplit("\n>>>", 1)[0])
-        out = '{"success":true,"message":"x"}' if ok else '{"success":false}'
+        out = {True: OK_STREAM, False: FAIL_STREAM, None: UNKNOWN_STREAM}[ok]
         return subprocess.CompletedProcess(command, code, stdout=out, stderr="")
     return run, sent
 
@@ -234,7 +278,7 @@ def test_drain_splits_into_batches_without_dropping():
 def test_drain_keeps_lines_when_send_fails():
     env = Env()
     run_wake(env, pr_event())
-    # Exit 0 without "success":true still counts as a failure.
+    # A failed SendMessage result counts as a failure, whatever the exit code.
     run, sent = fake_run([(1, False), (0, False)])
     with mock.patch.object(wake.subprocess, "run", side_effect=run), \
             mock.patch.object(wake.time, "sleep") as sleep, quiet():
@@ -258,7 +302,7 @@ def test_drain_retries_then_succeeds_after_timeout():
     def run(command, **kwargs):
         if results:
             raise results.pop()
-        return subprocess.CompletedProcess(command, 0, stdout='{"success": true}', stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout=OK_STREAM, stderr="")
     with mock.patch.object(wake.subprocess, "run", side_effect=run), \
             mock.patch.object(wake.time, "sleep"), quiet():
         assert wake.drain(env.args) == 0
@@ -297,7 +341,7 @@ def test_lines_appended_during_a_send_are_kept_and_sent():
         if not calls:  # a new event lands while the first send runs
             run_wake(env, pr_event(number=9, url="https://github.com/yesarang/taxy/pull/9"))
         calls.append(command[-1])
-        return subprocess.CompletedProcess(command, 0, stdout='{"success":true}', stderr="")
+        return subprocess.CompletedProcess(command, 0, stdout=OK_STREAM, stderr="")
     with mock.patch.object(wake.subprocess, "run", side_effect=run), quiet():
         assert wake.drain(env.args) == 0
     assert len(calls) == 2 and "pull/9" in calls[1] and env.lines() == []
@@ -370,15 +414,88 @@ def test_spool_remove_legacy_entries_one_per_sent_copy():
     env.close()
 
 
-def test_success_needs_stdout_json_true():
+def test_classify_reads_sendmessage_result_not_model_text():
+    S, F, U = wake.SENT, wake.FAILED, wake.UNKNOWN
+    cases = [
+        # The model rewords the result (the PR #51 regression): still sent.
+        (stream('{"success":true}', model_text="Message sent successfully."), S),
+        (stream('{"success" :\ttrue}'), S),                    # any JSON whitespace
+        (stream("ok", structured={"success": True}), S),       # structured result
+        # The model claims success but the tool said otherwise: not sent.
+        (stream('{"success":false}', model_text='{"success":true}'), F),
+        (stream("Not sent: that session can't receive messages"), F),
+        (stream('{"success":true}', is_error=True), F),        # an error result
+        (stream("ok", structured={"success": False}), F),
+        (stream(None, call=False, model_text='{"success":true}'), F),  # never called
+        ("", F),                                               # no output at all
+        (stream(None), U),                                     # called, no result
+        (stream("queued"), U),                                 # result says neither
+    ]
+    for stdout, expected in cases:
+        assert wake.classify_stream(stdout)[0] == expected, stdout
+
+
+def test_send_once_reports_the_tools_verdict_whatever_the_exit_code():
     env = Env()
-    cases = [("", '{"success":true}', False),       # stderr only: not success
-             ('{"success" :\ttrue}', "", True),     # any JSON whitespace
-             ('{"success":false}', "", False)]
-    for stdout, stderr, expected in cases:
-        done = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=stderr)
+    for stdout, code, expected in [(OK_STREAM, 1, wake.SENT),
+                                   (FAIL_STREAM, 0, wake.FAILED),
+                                   (UNKNOWN_STREAM, 0, wake.UNKNOWN),
+                                   ('{"success":true}', 0, wake.FAILED)]:
+        done = subprocess.CompletedProcess([], code, stdout=stdout, stderr="")
         with mock.patch.object(wake.subprocess, "run", return_value=done), quiet():
-            assert wake.send_once(env.args, SESSION, "agent-hub: x a/b") is expected
+            assert wake.send_once(env.args, SESSION, "agent-hub: x a/b") == expected
+    env.close()
+
+
+def test_timeout_after_sendmessage_call_is_unknown_not_failed():
+    env = Env()
+    exc = subprocess.TimeoutExpired(cmd="claude", timeout=1,
+                                    output=UNKNOWN_STREAM.encode(), stderr=b"")
+    with mock.patch.object(wake.subprocess, "run", side_effect=exc), quiet():
+        assert wake.send_once(env.args, SESSION, "m") == wake.UNKNOWN
+    exc = subprocess.TimeoutExpired(cmd="claude", timeout=1, output=None)
+    with mock.patch.object(wake.subprocess, "run", side_effect=exc), quiet():
+        assert wake.send_once(env.args, SESSION, "m") == wake.FAILED
+    env.close()
+
+
+def test_unclear_result_is_retried_once_then_removed():
+    env = Env()
+    run_wake(env, pr_event())
+    run, sent = fake_run([(0, None), (0, None)])
+    with mock.patch.object(wake.subprocess, "run", side_effect=run), \
+            mock.patch.object(wake.time, "sleep") as sleep, quiet():
+        assert wake.drain(env.args) == 0
+    # One send plus exactly one retry, then the batch leaves the spool.
+    assert len(sent) == 2 and sleep.call_args_list == [mock.call(30)]
+    assert env.lines() == [] and "no clear result" in env.log()
+    env.close()
+
+
+def test_unclear_count_survives_a_new_sender():
+    env = Env(extra=["--max-attempts", "1"])
+    run_wake(env, pr_event())
+    run, sent = fake_run([(0, None)])
+    with mock.patch.object(wake.subprocess, "run", side_effect=run), quiet():
+        assert wake.drain(env.args) == 1  # gives up; the line stays, marked
+    (entry,) = wake.spool_read(env.spool)
+    assert entry["unconfirmed"] == 1
+    # The next event's sender sends once more; still unclear: removed.
+    run, sent = fake_run([(0, None)])
+    with mock.patch.object(wake.subprocess, "run", side_effect=run), quiet():
+        assert wake.drain(env.args) == 0
+    assert len(sent) == 1 and env.lines() == []
+    env.close()
+
+
+def test_unclear_then_sent_clears_the_batch_without_extra_sends():
+    env = Env()
+    run_wake(env, pr_event())
+    run, sent = fake_run([(0, None), (0, True)])
+    with mock.patch.object(wake.subprocess, "run", side_effect=run), \
+            mock.patch.object(wake.time, "sleep"), quiet():
+        assert wake.drain(env.args) == 0
+    assert len(sent) == 2 and env.lines() == []
     env.close()
 
 
