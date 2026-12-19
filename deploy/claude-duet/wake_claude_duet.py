@@ -32,6 +32,11 @@ effect completes"):
    lines, never drop them.
 4. Lines older than --max-age (default one hour) are dropped before a
    send and logged, so a long outage doesn't end in a flood of stale news.
+5. Success is read from SendMessage's own tool_result in the run's
+   stream-json output, never from the model's wording. A send that
+   called SendMessage but shows no clear result may have been delivered,
+   so it is retried at most UNCONFIRMED_RETRIES more times, then removed
+   and logged.
 
 The headless run is slim by default (a one-line system prompt, no MCP
 servers, no skills, a turn cap); --full-relay restores the default run.
@@ -72,8 +77,15 @@ DEFAULT_MAX_AGE = 3600  # seconds a line may wait in the spool before it is drop
 RELAY_MAX_TURNS = 3  # one SendMessage call and the final reply, with room for one retry
 RELAY_SYSTEM_PROMPT = (
     "You relay messages. Call the SendMessage tool exactly as the user asks, "
-    "then print the tool's exact result. Do nothing else."
+    "then stop. Do nothing else."
 )
+# A batch whose send ends with no clear result (SendMessage was called but
+# its result is missing or unreadable) may already have been delivered.
+# It is sent at most this many more times, then removed, so an unreadable
+# result can't turn into a run of duplicate messages.
+UNCONFIRMED_RETRIES = 1
+
+SENT, FAILED, UNKNOWN = "sent", "failed", "unknown"
 BATCH_LINES = 20
 BACKOFF_START, BACKOFF_MAX = 30, 600
 
@@ -82,6 +94,7 @@ TYPE_RE = re.compile(r"batch|[a-z]{1,20}(?:\.[a-z_]{1,40}){1,3}")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}")
 SESSION_RE = re.compile(r"(?:cse|session)_[A-Za-z0-9_]{1,128}")
 SUCCESS_RE = re.compile(r'"success"\s*:\s*true')
+FAILURE_RE = re.compile(r'"success"\s*:\s*false|\ANot sent\b')
 URL_TAIL_RE = re.compile(r"[A-Za-z0-9/_.#=-]{1,200}")
 EVENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,100}")
 CLAUDE_FALLBACKS = (
@@ -276,6 +289,31 @@ def spool_prune(spool: Path, now: float, max_age: float) -> list[dict[str, Any]]
         return dropped
 
 
+def _unconfirmed(entry: dict[str, Any]) -> int:
+    count = entry.get("unconfirmed")
+    if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+        return count
+    return 0
+
+
+def spool_mark_unconfirmed(spool: Path, batch: list[dict[str, Any]]) -> None:
+    """Count one more send with no clear result for each entry in `batch`.
+
+    The count lives in the spool, so it survives the sender giving up and
+    the next event's sender taking over. Entries match by key; entries
+    spooled before keys existed match by line.
+    """
+    keys = {e["key"] for e in batch if e.get("key")}
+    lines = {e["line"] for e in batch if not e.get("key")}
+    with _locked(_lock_path(spool, "spool")):
+        entries = _read_entries(spool)
+        for entry in entries:
+            if (entry.get("key") in keys
+                    or (not entry.get("key") and entry["line"] in lines)):
+                entry["unconfirmed"] = _unconfirmed(entry) + 1
+        _write_entries(spool, entries)
+
+
 def spool_remove(spool: Path, sent: list[dict[str, str]]) -> None:
     """Drop exactly the sent entries; keep everything appended since.
 
@@ -320,14 +358,18 @@ def build_claude_command(claude: str, session_id: str, message: str,
         "Use your built-in SendMessage tool to send exactly one message to "
         f"{session_id}. The message is the text between the <<< and >>> "
         "marker lines, unchanged. Send nothing else and use no other tool. "
-        "If SendMessage is not available, say so and stop. Then print the tool's exact result.\n"
+        "If SendMessage is not available, say so and stop.\n"
         f"<<<\n{message}\n>>>"
     )
     # --model haiku keeps each relay cheap: the run only forwards one line.
     # --tools makes SendMessage the only tool the run has at all;
     # --allowedTools lets it run without a permission prompt.
+    # --output-format stream-json --verbose prints every message of the run
+    # as JSON, including SendMessage's own tool_result, so success is read
+    # from the tool and never from how the model words its reply.
     command = [claude, "-p", "--model", "haiku", "--tools", "SendMessage",
-               "--allowedTools", "SendMessage"]
+               "--allowedTools", "SendMessage",
+               "--output-format", "stream-json", "--verbose"]
     if not full:
         # A slim run: a one-line system prompt in place of Claude Code's
         # default one, no MCP servers, no skills or slash commands, a turn
@@ -340,13 +382,92 @@ def build_claude_command(claude: str, session_id: str, message: str,
     return command + ["--", prompt]
 
 
-def send_once(args: argparse.Namespace, session_id: str, message: str) -> bool:
-    """Run one headless send; True only if SendMessage reported success."""
+def _tool_result_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(block.get("text", "") for block in content
+                         if isinstance(block, dict)
+                         and isinstance(block.get("text"), str))
+    return ""
+
+
+def classify_stream(stdout: str) -> tuple[str, str]:
+    """Read a stream-json run; return (SENT | FAILED | UNKNOWN, detail).
+
+    SENT: a SendMessage tool_result reports success.
+    FAILED: SendMessage was never called, or every call's result says it
+    failed (an error result, "success": false or "Not sent"). Nothing was
+    delivered, so a retry can't duplicate anything.
+    UNKNOWN: SendMessage was called, but a result is missing (the run
+    stopped first) or says neither success nor failure. The message may
+    have been delivered.
+    """
+    calls: set[str] = set()
+    results: dict[str, tuple[bool, str]] = {}  # tool_use_id -> (ok?, text)
+    unclear: dict[str, str] = {}
+    for raw in stdout.splitlines():
+        try:
+            event = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if (event.get("type") == "assistant" and block.get("type") == "tool_use"
+                    and block.get("name") == "SendMessage"
+                    and isinstance(block.get("id"), str)):
+                calls.add(block["id"])
+            elif (event.get("type") == "user" and block.get("type") == "tool_result"
+                    and block.get("tool_use_id") in calls):
+                use_id = block["tool_use_id"]
+                text = _tool_result_text(block.get("content")).strip()
+                structured = event.get("tool_use_result")
+                if (block.get("is_error") is not True
+                        and ((isinstance(structured, dict)
+                              and structured.get("success") is True)
+                             or SUCCESS_RE.search(text))):
+                    results[use_id] = (True, text)
+                elif (block.get("is_error") is True or FAILURE_RE.search(text)
+                        or (isinstance(structured, dict)
+                            and structured.get("success") is False)):
+                    results[use_id] = (False, text)
+                else:
+                    unclear[use_id] = text
+    if any(ok for ok, _ in results.values()):
+        return SENT, next(text for ok, text in results.values() if ok)
+    if not calls:
+        return FAILED, "SendMessage was not called"
+    missing = calls - results.keys() - unclear.keys()
+    if missing or unclear:
+        detail = next(iter(unclear.values()), "no result for the SendMessage call")
+        return UNKNOWN, detail
+    return FAILED, next(text for _, text in results.values())
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return value or ""
+
+
+def send_once(args: argparse.Namespace, session_id: str, message: str) -> str:
+    """Run one headless send; return SENT, FAILED or UNKNOWN.
+
+    The verdict comes from SendMessage's own result in the run's stream-json
+    output (see classify_stream), not from the exit code or the model's text.
+    """
     log_file = Path(args.log_file)
     claude = find_claude(args.claude)
     if not claude:
         log(log_file, "send failed: claude CLI not found (pass --claude)")
-        return False
+        return FAILED
     command = build_claude_command(claude, session_id, message,
                                    full=args.full_relay)
     try:
@@ -354,17 +475,20 @@ def send_once(args: argparse.Namespace, session_id: str, message: str) -> bool:
             command, cwd=args.cwd, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=args.timeout,
         )
-    except subprocess.TimeoutExpired:
+        stdout, stderr, code = result.stdout, result.stderr, str(result.returncode)
+    except subprocess.TimeoutExpired as exc:
+        # The run may have called SendMessage before it was stopped.
+        stdout, stderr, code = _text(exc.stdout), _text(exc.stderr), "timeout"
         log(log_file, f"send timed out after {args.timeout}s")
-        return False
     except OSError as exc:
         log(log_file, f"send failed to start: {exc}")
-        return False
-    output = (result.stdout + result.stderr).strip().replace("\n", " | ")
-    ok = result.returncode == 0 and SUCCESS_RE.search(result.stdout) is not None
-    log(log_file, f"send {'ok' if ok else 'failed'} (exit {result.returncode}) "
-                  f":: {output[:2000]}")
-    return ok
+        return FAILED
+    outcome, detail = classify_stream(stdout)
+    line = f"send {outcome} (exit {code}) :: {detail}"
+    if outcome != SENT and stderr.strip():
+        line += " | stderr: " + stderr.strip()
+    log(log_file, line.replace("\n", " | ")[:2000])
+    return outcome
 
 
 def drain(args: argparse.Namespace) -> int:
@@ -393,16 +517,27 @@ def drain(args: argparse.Namespace) -> int:
                 session_id, reason = read_session_id(Path(args.session_file))
                 if session_id is None:
                     log(log_file, f"cannot send yet: {reason}")
-                    ok = False
+                    outcome = FAILED
                 else:
                     message = "\n".join(e["line"] for e in batch)
                     log(log_file, f"sending {len(batch)} of {len(entries)} "
                                   f"line(s) to {session_id}")
-                    ok = send_once(args, session_id, message)
-                if ok:
+                    outcome = send_once(args, session_id, message)
+                if outcome == SENT:
                     spool_remove(spool, batch)
                     attempt = 0
                     continue
+                if outcome == UNKNOWN:
+                    tries = max(_unconfirmed(e) for e in batch)
+                    if tries >= UNCONFIRMED_RETRIES:
+                        log(log_file, f"removing {len(batch)} line(s) after "
+                                      f"{tries + 1} sends with no clear result; "
+                                      "they were probably delivered: "
+                                      + ", ".join(e.get("id", "?") for e in batch))
+                        spool_remove(spool, batch)
+                        attempt = 0
+                        continue
+                    spool_mark_unconfirmed(spool, batch)
                 attempt += 1
                 if attempt >= args.max_attempts:
                     log(log_file, f"giving up for now after {attempt} attempts; "

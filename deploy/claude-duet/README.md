@@ -115,23 +115,36 @@ with a log line, never lost silently (docs/design.md section 7.1):
    and fsyncs it before it returns, so the event is on disk before the
    daemon acks it to the hub.
 2. One detached sender at a time (file lock) sends the spool, up to 20
-   lines per message, and removes lines only after SendMessage reports
+   lines per message, and removes lines once SendMessage reports
    `"success":true`. Events that arrive during a send join the next
    message, so a backlog of 41 events becomes 3 messages, not 41.
-3. A failed send (non-zero exit, no `"success":true`, timeout, missing
-   session id) keeps the lines and retries after 30s, 60s, 120s, ... up to
-   10 minutes apart, `--max-attempts` times (default 8). After that the
-   lines wait for the next event, whose sender sends them along.
+   The run uses `--output-format stream-json --verbose`, and the verdict
+   comes from SendMessage's own `tool_result` in that stream, never from
+   the model's reply or the exit code, so a model that rewords the result
+   can't make a delivered message look failed.
+3. A failed send keeps the lines and retries after 30s, 60s, 120s, ... up
+   to 10 minutes apart, `--max-attempts` times (default 8). After that the
+   lines wait for the next event, whose sender sends them along. A send
+   counts as failed when nothing was delivered: SendMessage was never
+   called, its result is an error, `"success":false` or `Not sent`, or the
+   session id is missing.
 
 4. Before each send, lines that have waited longer than `--max-age`
    (default one hour) are dropped and logged by event id. After a long
    outage, such as a plan usage limit, the main channel gets the events
    that are still fresh instead of a flood of stale ones. Lines spooled by
    an older version, which carry no timestamp, are kept.
+5. A send with no clear result (SendMessage was called, but the run
+   stopped before its result or the result says neither success nor
+   failure) may already have been delivered. Its lines are sent at most
+   once more, then removed and logged ("no clear result"), so an
+   unreadable result can't turn into repeated messages. The count is kept
+   in the spool, so it holds across senders.
 
 Delivery is at least once for lines younger than `--max-age`: a crash
-between a send and the spool update can repeat lines, never drop them. `"success":true` means the server accepted
-the message for the session; SendMessage does not report whether the
+between a send and the spool update can repeat lines, and a send with no
+clear result can repeat them once. `"success":true` means the server
+accepted the message for the session; SendMessage does not report whether the
 session read it.
 
 `ci.completed` (one event per CI job) is skipped by default; `pr.ci_green`
@@ -140,10 +153,14 @@ to choose the skipped types yourself.
 
 ## Test with one replayed event
 
-Dry run, nothing sent: a temporary spool, and a fake `claude` that reports
-success instead of sending:
+Dry run, nothing sent: a temporary spool, and a fake `claude` that prints
+the stream-json of a successful SendMessage call instead of sending:
 
-    printf '#!/bin/sh\necho %s\n' "'{\"success\":true}'" > /tmp/fake-claude
+    cat > /tmp/fake-claude <<'FAKE'
+    #!/bin/sh
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"SendMessage","input":{}}]}}'
+    echo '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"{\"success\":true}"}]}}'
+    FAKE
     chmod +x /tmp/fake-claude
     echo '{"id":"replay1","type":"pr.ci_red","repo":"yesarang/taxy",
            "pr":{"number":42,"url":"https://github.com/yesarang/taxy/pull/42"}}' |
@@ -154,4 +171,4 @@ success instead of sending:
 
 Live: drop `--spool` and `--claude /tmp/fake-claude` (or point `--claude` at
 the real CLI). The main channel should receive one `agent-hub:` message, and
-the log shows SendMessage's exact result.
+the log shows `send sent` with SendMessage's exact result.
