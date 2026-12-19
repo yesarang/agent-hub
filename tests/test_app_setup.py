@@ -78,11 +78,14 @@ def flow_server(tmp_path):
 def test_callback_exchanges_the_code_and_writes_private_files(
         flow_server, tmp_path):
     flow, base, calls = flow_server
-    page = httpx.get(f"{base}/")
+    def get(path):
+        return httpx.get(f"{base}{path}", timeout=5)
+    page = get("/")
     assert page.status_code == 200 and "name=manifest" in page.text
-    assert httpx.get(f"{base}/callback?code=c1&state=bad").status_code == 400
+    assert get("/callback?code=c1&state=bad").status_code == 400
+    assert get("/callback?code=c1&state=%C3%A9").status_code == 400
     assert calls == [] and not flow.done.is_set()
-    r = httpx.get(f"{base}/callback?code=c1&state=good")
+    r = get("/callback?code=c1&state=good")
     assert r.status_code == 200
     assert calls == ["https://api.github.com/app-manifests/c1/conversions"]
     assert flow.done.is_set() and flow.error is None
@@ -96,7 +99,7 @@ def test_callback_exchanges_the_code_and_writes_private_files(
     for path in (key, env):
         assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     # a second callback does nothing
-    assert httpx.get(f"{base}/callback?code=c2&state=good").status_code == 409
+    assert get("/callback?code=c2&state=good").status_code == 409
     assert len(calls) == 1
 
 
@@ -106,6 +109,13 @@ def test_save_never_overwrites(tmp_path):
         app_setup.save(APP, str(tmp_path))
     assert (tmp_path / "agent-hub-test.env").read_text() == "keep"
     assert not (tmp_path / "agent-hub-test.private-key.pem").exists()
+
+
+@pytest.mark.parametrize("slug", ["../escape", "a/b", "", None, "UPPER"])
+def test_save_rejects_an_odd_slug(tmp_path, slug):
+    with pytest.raises(ValueError):
+        app_setup.save(dict(APP, slug=slug), str(tmp_path / "out"))
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_failed_exchange_is_reported(tmp_path):
@@ -127,7 +137,8 @@ def test_failed_exchange_is_reported(tmp_path):
 
 
 @pytest.mark.parametrize("url", ["http://hub.example.com", "hub.example.com",
-                                 "https://", "https://h.example.com/?a=1"])
+                                 "https://", "https://h.example.com/?a=1",
+                                 "https://user:pw@h.example.com"])
 def test_main_rejects_a_bad_hub_url(url, capsys):
     assert app_setup.main(["--hub-url", url, "--no-browser"]) == 2
     assert "https URL" in capsys.readouterr().err
