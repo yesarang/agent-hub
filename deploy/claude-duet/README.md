@@ -5,7 +5,10 @@ The main channel is a cloud session that the daemon cannot reach directly,
 so `wake_claude_duet.py` (the daemon's `command` adapter) runs one headless
 `claude -p --model haiku` on the Mac whose only allowed tool is SendMessage,
 and sends the main channel a one-line signal. Haiku is enough to relay one
-line and uses less plan usage per event than the default model:
+line and uses less plan usage per event than the default model. No
+documented interface sends a message to a cloud session without a model
+turn (see issue #50), so the run is kept as small as possible instead (see
+Slim relay run):
 
     agent-hub: pr.ci_red yesarang/taxy#42 https://github.com/yesarang/taxy/pull/42
 
@@ -67,11 +70,45 @@ Delivery semantics).
 Options: `--log-file` (default
 `~/.local/state/agent-hub/claude-duet-wake.log`), `--cwd` (working directory
 for the headless run, default `$HOME`), `--timeout` (seconds before a send is
-abandoned, default 180).
+abandoned, default 180), `--max-age` (seconds a line may wait unsent before
+it is dropped, default 3600; `0` keeps lines forever), `--full-relay` (see
+Slim relay run).
+
+## Slim relay run
+
+The relay only forwards text, so by default its run leaves out everything
+it doesn't need:
+
+    claude -p --model haiku --tools SendMessage --allowedTools SendMessage \
+      --system-prompt "<one-line relay instruction>" \
+      --strict-mcp-config --disable-slash-commands --max-turns 3 \
+      --no-session-persistence -- "<message>"
+
+- `--system-prompt` replaces Claude Code's long default system prompt.
+- `--strict-mcp-config` connects no MCP servers (none are passed).
+- `--disable-slash-commands` loads no skills or commands.
+- `--max-turns 3` stops a run that loops instead of sending.
+- `--no-session-persistence` writes no session file per send.
+
+If a slim send fails where the old one worked (the log shows SendMessage's
+exact result), add `--full-relay` to the adapter's `command` to go back to
+the previous run, and open an issue with the log line.
+
+To compare what the two runs cost on your Mac, run each once with a prompt
+that calls no tool and compare `usage` and `total_cost_usd`:
+
+    cd "$(mktemp -d)"
+    claude -p --model haiku --tools SendMessage --allowedTools SendMessage \
+      --output-format json --no-session-persistence -- "Reply OK. Call no tool."
+    claude -p --model haiku --tools SendMessage --allowedTools SendMessage \
+      --system-prompt "You relay messages." --strict-mcp-config \
+      --disable-slash-commands --max-turns 3 --no-session-persistence \
+      --output-format json -- "Reply OK. Call no tool."
 
 ## Delivery semantics
 
-No event is dropped once the daemon acks it (docs/design.md section 7.1):
+Once the daemon acks an event, it is sent or, after `--max-age`, dropped
+with a log line, never lost silently (docs/design.md section 7.1):
 
 1. The adapter appends the signal line to a spool file
    (`--spool`, default `~/.local/state/agent-hub/claude-duet-spool.jsonl`)
@@ -86,8 +123,14 @@ No event is dropped once the daemon acks it (docs/design.md section 7.1):
    10 minutes apart, `--max-attempts` times (default 8). After that the
    lines wait for the next event, whose sender sends them along.
 
-Delivery is at least once: a crash between a send and the spool update can
-repeat lines, never drop them. `"success":true` means the server accepted
+4. Before each send, lines that have waited longer than `--max-age`
+   (default one hour) are dropped and logged by event id. After a long
+   outage, such as a plan usage limit, the main channel gets the events
+   that are still fresh instead of a flood of stale ones. Lines spooled by
+   an older version, which carry no timestamp, are kept.
+
+Delivery is at least once for lines younger than `--max-age`: a crash
+between a send and the spool update can repeat lines, never drop them. `"success":true` means the server accepted
 the message for the session; SendMessage does not report whether the
 session read it.
 

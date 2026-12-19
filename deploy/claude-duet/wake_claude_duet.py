@@ -30,6 +30,11 @@ effect completes"):
    backoff; if it still fails, the next event retries them. Delivery is
    at least once: a crash between a send and the spool update can repeat
    lines, never drop them.
+4. Lines older than --max-age (default one hour) are dropped before a
+   send and logged, so a long outage doesn't end in a flood of stale news.
+
+The headless run is slim by default (a one-line system prompt, no MCP
+servers, no skills, a turn cap); --full-relay restores the default run.
 
 Usage (daemon.json):
 
@@ -63,6 +68,12 @@ DEFAULT_SPOOL = STATE_DIR / "claude-duet-spool.jsonl"
 DEFAULT_TIMEOUT = 180
 DEFAULT_MAX_ATTEMPTS = 8
 DEFAULT_SKIP_TYPES = ("ci.completed",)  # one per CI job; pr.ci_green/red cover it
+DEFAULT_MAX_AGE = 3600  # seconds a line may wait in the spool before it is dropped
+RELAY_MAX_TURNS = 3  # one SendMessage call and the final reply, with room for one retry
+RELAY_SYSTEM_PROMPT = (
+    "You relay messages. Call the SendMessage tool exactly as the user asks, "
+    "then print the tool's exact result. Do nothing else."
+)
 BATCH_LINES = 20
 BACKOFF_START, BACKOFF_MAX = 30, 600
 
@@ -193,7 +204,7 @@ def _lock_path(spool: Path, kind: str) -> Path:
     return spool.with_name(spool.name + f".{kind}.lock")
 
 
-def spool_append(spool: Path, entry: dict[str, str]) -> None:
+def spool_append(spool: Path, entry: dict[str, Any]) -> None:
     """Append one entry and fsync it, so it survives a crash after we ack."""
     with _locked(_lock_path(spool, "spool")):
         fd = os.open(spool, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
@@ -229,6 +240,42 @@ def spool_read(spool: Path) -> list[dict[str, str]]:
         return _read_entries(spool)
 
 
+def _write_entries(spool: Path, entries: list[dict[str, Any]]) -> None:
+    """Replace the spool's contents atomically. Hold the spool lock."""
+    tmp = spool.with_name(spool.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, "".join(json.dumps(e) + "\n" for e in entries).encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, spool)
+
+
+def spool_prune(spool: Path, now: float, max_age: float) -> list[dict[str, Any]]:
+    """Drop entries spooled more than `max_age` seconds ago; return them.
+
+    A long outage (a plan usage limit, a missing session id) can leave
+    hundreds of stale lines; sending them later only floods the channel
+    with news that is no longer actionable. Entries without a timestamp
+    (spooled before timestamps existed) are kept. `max_age` <= 0 keeps
+    everything.
+    """
+    if max_age <= 0:
+        return []
+    with _locked(_lock_path(spool, "spool")):
+        entries = _read_entries(spool)
+        keep, dropped = [], []
+        for entry in entries:
+            ts = entry.get("ts")
+            stale = (isinstance(ts, (int, float)) and not isinstance(ts, bool)
+                     and now - ts > max_age)
+            (dropped if stale else keep).append(entry)
+        if dropped:
+            _write_entries(spool, keep)
+        return dropped
+
+
 def spool_remove(spool: Path, sent: list[dict[str, str]]) -> None:
     """Drop exactly the sent entries; keep everything appended since.
 
@@ -250,14 +297,7 @@ def spool_remove(spool: Path, sent: list[dict[str, str]]) -> None:
                     legacy[content] -= 1
                     continue
             keep.append(entry)
-        tmp = spool.with_name(spool.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, "".join(json.dumps(e) + "\n" for e in keep).encode())
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, spool)
+        _write_entries(spool, keep)
 
 
 # --- sending --------------------------------------------------------------
@@ -274,7 +314,8 @@ def find_claude(explicit: str | None) -> str | None:
     return None
 
 
-def build_claude_command(claude: str, session_id: str, message: str) -> list[str]:
+def build_claude_command(claude: str, session_id: str, message: str,
+                         full: bool = False) -> list[str]:
     prompt = (
         "Use your built-in SendMessage tool to send exactly one message to "
         f"{session_id}. The message is the text between the <<< and >>> "
@@ -285,8 +326,18 @@ def build_claude_command(claude: str, session_id: str, message: str) -> list[str
     # --model haiku keeps each relay cheap: the run only forwards one line.
     # --tools makes SendMessage the only tool the run has at all;
     # --allowedTools lets it run without a permission prompt.
-    return [claude, "-p", "--model", "haiku", "--tools", "SendMessage",
-            "--allowedTools", "SendMessage", "--", prompt]
+    command = [claude, "-p", "--model", "haiku", "--tools", "SendMessage",
+               "--allowedTools", "SendMessage"]
+    if not full:
+        # A slim run: a one-line system prompt in place of Claude Code's
+        # default one, no MCP servers, no skills or slash commands, a turn
+        # cap and no session file on disk. Each of these cuts what the run
+        # reads (and the plan usage it costs) without touching SendMessage.
+        command += ["--system-prompt", RELAY_SYSTEM_PROMPT,
+                    "--strict-mcp-config", "--disable-slash-commands",
+                    "--max-turns", str(RELAY_MAX_TURNS),
+                    "--no-session-persistence"]
+    return command + ["--", prompt]
 
 
 def send_once(args: argparse.Namespace, session_id: str, message: str) -> bool:
@@ -296,7 +347,8 @@ def send_once(args: argparse.Namespace, session_id: str, message: str) -> bool:
     if not claude:
         log(log_file, "send failed: claude CLI not found (pass --claude)")
         return False
-    command = build_claude_command(claude, session_id, message)
+    command = build_claude_command(claude, session_id, message,
+                                   full=args.full_relay)
     try:
         result = subprocess.run(
             command, cwd=args.cwd, stdin=subprocess.DEVNULL,
@@ -329,6 +381,11 @@ def drain(args: argparse.Namespace) -> int:
                 return 0  # the running sender will pick our line up
             attempt = 0
             while True:
+                dropped = spool_prune(spool, time.time(), args.max_age)
+                if dropped:
+                    log(log_file, f"dropped {len(dropped)} line(s) older than "
+                                  f"{args.max_age}s: "
+                                  + ", ".join(e.get("id", "?") for e in dropped))
                 entries = spool_read(spool)
                 if not entries:
                     break
@@ -383,7 +440,8 @@ def wake(args: argparse.Namespace, stdin_text: str) -> int:
         return 0
     try:
         spool_append(Path(args.spool),
-                     {"key": uuid.uuid4().hex, "id": event_id, "line": line})
+                     {"key": uuid.uuid4().hex, "id": event_id, "line": line,
+                      "ts": time.time()})
     except OSError as exc:
         # Non-zero exit is ignored by the daemon, but the log shows the loss.
         log(log_file, f"LOST {event_id}: could not write spool: {exc}: {line}")
@@ -405,9 +463,12 @@ def wake(args: argparse.Namespace, stdin_text: str) -> int:
 def forwarded_args(args: argparse.Namespace) -> list[str]:
     out = ["--session-file", args.session_file, "--log-file", args.log_file,
            "--spool", args.spool, "--timeout", str(args.timeout),
-           "--max-attempts", str(args.max_attempts), "--cwd", args.cwd]
+           "--max-attempts", str(args.max_attempts), "--cwd", args.cwd,
+           "--max-age", str(args.max_age)]
     if args.claude:
         out += ["--claude", args.claude]
+    if args.full_relay:
+        out.append("--full-relay")
     return out
 
 
@@ -425,6 +486,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="seconds before one send is abandoned")
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS,
                         help="failed sends before the sender waits for the next event")
+    parser.add_argument("--max-age", type=int, default=DEFAULT_MAX_AGE,
+                        help="seconds a line may wait in the spool before it is "
+                             "dropped unsent (0 keeps lines forever; default 3600)")
+    parser.add_argument("--full-relay", action="store_true",
+                        help="run the relay with Claude Code's default system "
+                             "prompt, MCP servers and skills (the pre-slim run)")
     parser.add_argument("--skip-type", action="append",
                         help="event type to skip (repeatable; default: ci.completed)")
     # Internal: set when this script re-runs itself as the detached sender.

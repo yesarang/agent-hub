@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -92,10 +93,35 @@ def test_read_session_id():
 
 def test_claude_command_allows_only_sendmessage():
     command = wake.build_claude_command("/bin/claude", SESSION, "agent-hub: x a/b")
+    assert command[:8] == ["/bin/claude", "-p", "--model", "haiku",
+                           "--tools", "SendMessage",
+                           "--allowedTools", "SendMessage"]
+    assert command[-2] == "--"
+    assert SESSION in command[-1] and "<<<\nagent-hub: x a/b\n>>>" in command[-1]
+
+
+def test_claude_command_is_slim_by_default():
+    command = wake.build_claude_command("/bin/claude", SESSION, "agent-hub: x a/b")
+    flags = command[8:-2]
+    assert flags[flags.index("--system-prompt") + 1] == wake.RELAY_SYSTEM_PROMPT
+    assert flags[flags.index("--max-turns") + 1] == str(wake.RELAY_MAX_TURNS)
+    for flag in ("--strict-mcp-config", "--disable-slash-commands",
+                 "--no-session-persistence"):
+        assert flag in flags
+
+
+def test_full_relay_keeps_the_default_run():
+    command = wake.build_claude_command("/bin/claude", SESSION, "m", full=True)
     assert command[:9] == ["/bin/claude", "-p", "--model", "haiku",
                            "--tools", "SendMessage",
                            "--allowedTools", "SendMessage", "--"]
-    assert SESSION in command[9] and "<<<\nagent-hub: x a/b\n>>>" in command[9]
+    env = Env(extra=["--full-relay"])
+    assert env.args.full_relay and "--full-relay" in wake.forwarded_args(env.args)
+    run, _ = fake_run([(0, True)])
+    with mock.patch.object(wake.subprocess, "run", side_effect=run) as patched, quiet():
+        assert wake.send_once(env.args, SESSION, "m")
+    assert "--system-prompt" not in patched.call_args.args[0]
+    env.close()
 
 
 class Env:
@@ -373,3 +399,40 @@ def test_daemon_token_file_relative_path_and_mode_warning():
         with mock.patch.object(sys, "stderr", err):
             load_config(str(config))
         assert err.getvalue() == ""
+
+
+def test_spooled_entries_carry_a_timestamp():
+    env = Env()
+    before = time.time()
+    run_wake(env, pr_event())
+    (entry,) = wake.spool_read(env.spool)
+    assert before <= entry["ts"] <= time.time()
+    env.close()
+
+
+def test_drain_drops_lines_older_than_max_age():
+    env = Env()
+    now = time.time()
+    wake.spool_append(env.spool, {"key": "old", "id": "e-old", "line": "agent-hub: old a/b",
+                                  "ts": now - 3601})
+    wake.spool_append(env.spool, {"key": "new", "id": "e-new", "line": "agent-hub: new a/b",
+                                  "ts": now - 60})
+    wake.spool_append(env.spool, {"key": "legacy", "id": "e-legacy",
+                                  "line": "agent-hub: legacy a/b"})
+    run, sent = fake_run([(0, True)])
+    with mock.patch.object(wake.subprocess, "run", side_effect=run), quiet():
+        assert wake.drain(env.args) == 0
+    assert sent == ["agent-hub: new a/b\nagent-hub: legacy a/b"]
+    assert "dropped 1 line(s) older than 3600s: e-old" in env.log()
+    assert env.lines() == []
+    env.close()
+
+
+def test_max_age_zero_keeps_old_lines():
+    env = Env(extra=["--max-age", "0"])
+    assert "--max-age" in wake.forwarded_args(env.args)
+    wake.spool_append(env.spool, {"key": "old", "id": "e-old", "line": "agent-hub: old a/b",
+                                  "ts": time.time() - 86400})
+    assert wake.spool_prune(env.spool, time.time(), env.args.max_age) == []
+    assert env.lines() == ["agent-hub: old a/b"]
+    env.close()
