@@ -1,8 +1,8 @@
 # agent-hub — Design Document
 
-Status: draft (2026-12-16)
-Language: Python
-License: MIT
+- Status: draft (2026-12-16)
+- Language: Python
+- License: MIT
 
 ## 1. Problem
 
