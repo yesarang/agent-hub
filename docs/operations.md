@@ -78,8 +78,10 @@ AGENT_HUB_DB=/path/to/agent-hub.db \
 
 Running `issue` for an agent that already has a token rotates it: the
 old token stops working. `--repos` is optional in both commands; it
-limits the agent, and everything it delegates, to those repos. An agent
-that only has an env token (`AGENT_HUB_TOKENS`) needs an `issue` first.
+limits the agent, and everything it delegates, to those repos. It
+replaces the agent's repo list rather than adding to it, so to add one
+repo, list all of them. Without `--repos` the scope stays as it is.
+An agent that only has an env token (`AGENT_HUB_TOKENS`) needs an `issue` first.
 
 The issuer then mints a child token with its own token. The child is
 named `<agent>/<name>`, and its token is returned once:
