@@ -28,6 +28,7 @@ import argparse
 import html
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -58,6 +59,8 @@ EVENTS = [
     "pull_request_review_thread",
     "workflow_run",
 ]
+
+_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,99}")
 
 GITHUB = "https://github.com"
 API = "https://api.github.com"
@@ -128,6 +131,8 @@ def _write_private(path: str, text: str) -> None:
 def save(app: dict, out_dir: str) -> tuple[str, str]:
     """Write the App's key and env file; return their paths."""
     slug = app["slug"]
+    if not isinstance(slug, str) or not _SLUG.fullmatch(slug):
+        raise ValueError(f"unexpected App slug from GitHub: {slug!r}")
     key_path = os.path.abspath(os.path.join(out_dir,
                                             f"{slug}.private-key.pem"))
     env_path = os.path.abspath(os.path.join(out_dir, f"{slug}.env"))
@@ -181,7 +186,8 @@ def _handler(flow: _Flow):
             query = parse_qs(url.query)
             code = (query.get("code") or [""])[0]
             state = (query.get("state") or [""])[0]
-            if not code or not secrets.compare_digest(state, flow.state):
+            if not code or not secrets.compare_digest(
+                    state.encode(), flow.state.encode()):
                 self._send(400, "<p>Unexpected callback: the state did not"
                                 " match. Start the setup again.</p>")
                 return
@@ -224,9 +230,9 @@ def main(argv: list[str] | None = None) -> int:
 
     hub = urlsplit(args.hub_url)
     if hub.scheme != "https" or not hub.hostname or hub.query \
-            or hub.fragment:
-        print("--hub-url must be an https URL with no query, like"
-              " https://hub.example.com", file=sys.stderr)
+            or hub.fragment or hub.username or hub.password:
+        print("--hub-url must be an https URL with no query or user"
+              " name, like https://hub.example.com", file=sys.stderr)
         return 2
     if not os.path.isdir(args.out_dir):
         print(f"--out-dir {args.out_dir} is not a directory",
