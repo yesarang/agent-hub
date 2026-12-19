@@ -4,8 +4,6 @@ Status: draft (2026-12-16)
 Language: Python
 License: MIT
 
-All code and documentation in this repository are written in English.
-
 ## 1. Problem
 
 When several agents (Claude Duet, Claude CLI, Grok Build, Grok Bot,
